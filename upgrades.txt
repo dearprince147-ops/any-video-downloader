@@ -1,0 +1,22 @@
+first of all make a folder for older versions and place all the
+older files into it like the older versions and the dev older
+first of all give a version to the current version like v1.0
+then create a new dev version of this current version
+so the currwnt version is safe and we can impliment more on the dev
+then i want you to analyze the bwlow requested implimentations
+and let me know your thaughts on them or if they can be even better
+or have i missed something so present me a report and only build when i approve
+
+1. Video qualities right now its limited to 720p please bump it upto 4k and for fps it should always prioritize higher fps if available which it already does it i think and if the link doesn't provides the selected quality it should download the best possible quality link provides
+2. Paste button in the add link field so its easier to add links if its possible then its gonna be a game changer and if it cant be done then skip it
+3. Playlists link when i paste a link of a playlist it should have a button to tap or press for playlists and if i press the button and enter then and open a new screen listing all the containing videos in the link and playlist title and also the buttons functions to choose which i want to download from the playlist or select all or deselect all and if i dont check the playlist button it should only download the video from the playlist link i pasted
+4. Only audio downloading i can configure in setting at what format i want to download the audios in wav or mp3 and while adding link in the field i should also have a button to check if i only want to download the audio
+5. Default download directory it should auto create folder in download directory named Any Video Downloader and inside this one all folders should be auto created playlist folder should have the playlist title name and one for Audio and one for Video
+
+These are the ones i can think of since i love the fuctionality of
+this app so much i plan to make it accessable for the community
+and publish it on github so 
+everyone can use it even on windows linux and 
+note no cookies support for now 
+i'll think about it based on users feedbacks
+
