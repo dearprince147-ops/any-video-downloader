@@ -1,6 +1,11 @@
+# never publish: dev copy, legacy lineage, personal notes, backups
+app.dev.py
+old/
+upgrades.txt
+upgrades-plan.md
+*.bak
+*.orig
 __pycache__/
 *.pyc
 *.pyo
-*.bak
-*.orig
 .venv/

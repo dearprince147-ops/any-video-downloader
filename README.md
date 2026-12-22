@@ -95,8 +95,7 @@ python app.py --no-update     # skip the daily check
 - **4K/1440p is AV1 or VP9 + AAC.** No streaming site serves H.264 above 1080p, so
   above that resolution the file needs a device that decodes AV1/VP9 (most phones and
   modern players do; old TVs and some editors don't). Up to 1080p you get H.264 + AAC
-  for maximum compatibility — verified against a real 4K source, see
-  `upgrades-plan.md`.
+  for maximum compatibility (checked against a real 4K source).
 - Live streams, subtitles, playlists-over-the-UI and browser cookies are not in yet.
 
 ## Roadmap
@@ -107,8 +106,6 @@ python app.py --no-update     # skip the daily check
 | v1.1 | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
 | v1.2 | playlist picker: list the videos in a playlist, choose what to download |
 | v1.3 | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging |
-
-Feature detail and reasoning live in `upgrades-plan.md`.
 
 ## Development
 
