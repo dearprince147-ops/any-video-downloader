@@ -17,6 +17,8 @@ enter open a finished file              s   settings      ?  all keys
 u    restore last session               q   quit
 ```
 
+In the playlist picker: `space` picks a row, `a` all, `n` none, `Esc` closes.
+
 ## Features
 
 - **Live per-download cards** — speed, ETA, downloaded/total size, which stream
@@ -36,6 +38,10 @@ u    restore last session               q   quit
   Wayland, X11, PowerShell and macOS all supported).
 - **Tidy folders** — `Any Video Downloader/Video/`, `…/Audio/` (and a folder per
   playlist from v1.2), created for you.
+- **Playlists** — a pure playlist or channel link opens a picker: one fast listing
+  (no formats, no downloads), a filter box, All/None, and only what you tick gets
+  queued. A `watch?v=…&list=…` link still downloads just the video unless you tap
+  `Playlist`. Videos already in that playlist's folder are marked and left unticked.
 - **Keyboard *and* touch** — every row and button is tappable, so it works with a
   thumb on a phone keyboard-free as well as from a real keyboard.
 - **Keeps yt-dlp fresh** — installs it on first run (pip), checks daily, and only
@@ -76,6 +82,7 @@ py app.py
 | | |
 |---|---|
 | Downloads | `~/storage/shared/download/Any Video Downloader/{Video,Audio}/` (Termux), `~/Downloads/Any Video Downloader/{Video,Audio}/` (Linux/Windows) |
+| Playlists | `…/Any Video Downloader/Playlists/<playlist title>/` |
 | Settings | `~/.config/anyvideodownloader/settings.json` (`%APPDATA%` on Windows, v1.3) |
 | Queue | `~/.config/anyvideodownloader/queue.json` |
 | Log | `~/.config/anyvideodownloader/avd.log` |
@@ -106,7 +113,7 @@ python app.py --no-update     # skip the daily check
 - **wav from a lossy source is a big file with no extra quality.** For music, `mp3`
   or `keep original` (`m4a`) is almost always what you want; wav is for extracting
   from something that was already lossless.
-- Live streams, subtitles, playlists-over-the-UI and browser cookies are not in yet.
+- Live streams, subtitles and browser cookies are not in yet.
 
 ## Roadmap
 
@@ -114,7 +121,7 @@ python app.py --no-update     # skip the daily check
 |---|---|
 | v1.0 | the first Textual release |
 | **v1.1** | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
-| v1.2 | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
+| **v1.2** | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
 | v1.3 | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging |
 
 ## Development

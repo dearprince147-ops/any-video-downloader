@@ -68,6 +68,9 @@ async def test_ui():
             eng.jobs[0].audio, eng.jobs[0].fmt = True, fmt
             app.dash.sync()
         eng.jobs[0].audio, eng.jobs[0].fmt = False, None
+        eng.jobs[0].playlist, eng.jobs[0].pl_index, eng.jobs[0].pl_total = "Cool List", 2, 7
+        app.dash.sync()                                       # playlist label on a card
+        eng.jobs[0].playlist = None
         await pilot.pause()
         check("no error screen", app.is_running and not app.screen.__class__.__name__.endswith("ErrorScreen"))
         check("every state painted", len(app.dash.cards) == 2)
@@ -224,11 +227,171 @@ async def test_narrow():
               [(h.action, h.width_hint, h.display) for h in app.dash.query(avd.Hint)])
 
 
+def playlist_data(title="Cool/ List: 2024", count=5, kind="playlist"):
+    entries = [{"_type": "url", "url": f"https://youtu.be/v{i}", "title": f"Video {i}", "id": f"v{i}",
+                "duration": 60 + i} for i in range(1, count + 1)]
+    return {"_type": kind, "title": title, "entries": entries}
+
+
+async def test_playlist_picker():
+    print("playlist picker")
+    app, eng, upd = make_app(tempfile.mkdtemp())
+    data = playlist_data()
+    real, avd.probe_playlist = avd.probe_playlist, lambda url: (data, None)
+    try:
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause()
+            check("playlist link added nothing by itself", not eng.jobs, eng.jobs)
+            app.add_links("https://www.youtube.com/playlist?list=PLabc")
+            await pilot.pause(0.4)
+            check("picker opened for a pure playlist", isinstance(app.screen, avd.PlaylistScreen),
+                  type(app.screen).__name__)
+            screen = app.screen
+            check("title sanitised into a folder name", screen.pl_title == "Cool List 2024", screen.pl_title)
+            lst = screen.query_one(avd.SelectionList)
+            check("every entry listed", lst.option_count == 5, lst.option_count)
+            check("nothing picked yet", screen.checked == set(), screen.checked)
+            await pilot.press("space")                     # the list has focus after loading
+            await pilot.pause()
+            check("space picks the highlighted row", screen.checked == {0}, screen.checked)
+            await pilot.press("a")
+            await pilot.pause()
+            check("'a' picks everything", screen.checked == {0, 1, 2, 3, 4}, screen.checked)
+            await pilot.press("n")
+            await pilot.pause()
+            check("'n' clears everything", screen.checked == set(), screen.checked)
+            screen.query_one("#plfilter", avd.Input).focus()
+            await pilot.press(*"video 3")
+            await pilot.pause(0.3)
+            check("filter narrows the list", lst.option_count == 1, lst.option_count)
+            lst.focus()
+            await pilot.press("space")
+            await pilot.pause()
+            check("a pick made while filtered sticks", screen.checked == {2}, screen.checked)
+            screen.query_one("#plfilter", avd.Input).focus()
+            await pilot.press(*(["backspace"] * 7))
+            await pilot.pause(0.3)
+            check("clearing the filter restores the list", lst.option_count == 5, lst.option_count)
+            check("and keeps the pick", 2 in screen.checked, screen.checked)
+            await pilot.click("#all")
+            await pilot.pause()
+            check("All button picks everything", len(screen.checked) == 5, screen.checked)
+            await pilot.click("#go")
+            await pilot.pause(0.4)
+            check("picker closed", not isinstance(app.screen, avd.PlaylistScreen), type(app.screen).__name__)
+            check("five jobs queued", len(eng.jobs) == 5, len(eng.jobs))
+            check("all tagged with the playlist", all(j.playlist == "Cool List 2024" for j in eng.jobs),
+                  [j.playlist for j in eng.jobs])
+            check("order kept", [j.url for j in eng.jobs] == [f"https://youtu.be/v{i}" for i in range(1, 6)],
+                  [j.url for j in eng.jobs])
+            check("each lands in the playlist folder",
+                  all("Playlists" in eng.job_dir(j) for j in eng.jobs), eng.job_dir(eng.jobs[0]))
+            check("cards mounted for all of them", len(app.dash.cards) == 5, len(app.dash.cards))
+    finally:
+        avd.probe_playlist = real
+
+
+async def test_playlist_edge_cases():
+    print("playlist edge cases")
+    for label, data, expect in (("a single video comes back as one entry", playlist_data(kind="video", count=1),
+                                 "video"),
+                                ("an empty playlist", {"_type": "playlist", "title": "Empty", "entries": []},
+                                 "empty")):
+        app, eng, upd = make_app(tempfile.mkdtemp())
+        real, avd.probe_playlist = avd.probe_playlist, lambda url, d=data: (d, None)
+        try:
+            async with app.run_test(size=(90, 30)) as pilot:
+                await pilot.pause()
+                app.add_links("https://www.youtube.com/playlist?list=PLabc")
+                await pilot.pause(0.4)
+                screen = app.screen
+                if expect == "video":
+                    check(label + ": listed as one row", screen.query_one(avd.SelectionList).option_count == 1,
+                          screen.query_one(avd.SelectionList).option_count)
+                    await pilot.press("space")
+                    await pilot.pause()
+                    await pilot.click("#go")
+                    await pilot.pause(0.3)
+                    check(label + ": queued as a plain video",
+                          len(eng.jobs) == 1 and eng.jobs[0].playlist is None,
+                          [(j.url, j.playlist) for j in eng.jobs])
+                    check(label + ": lands in Video/", eng.job_dir(eng.jobs[0]).endswith("Video"),
+                          eng.job_dir(eng.jobs[0]))
+                else:
+                    check(label + ": says so instead of crashing", isinstance(screen, avd.PlaylistScreen)
+                          and "Nothing" in str(screen.query_one("#plstatus").content), label)
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    check(label + ": nothing queued", not eng.jobs, eng.jobs)
+        finally:
+            avd.probe_playlist = real
+
+    print("probe failure")
+    app, eng, upd = make_app(tempfile.mkdtemp())
+    real, avd.probe_playlist = avd.probe_playlist, lambda url: (None, "Sign in to confirm you're not a bot")
+    try:
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause()
+            app.add_links("https://www.youtube.com/playlist?list=PLabc")
+            await pilot.pause(0.4)
+            status = str(app.screen.query_one("#plstatus").content)
+            check("probe failure is explained", "not a bot" in status, status)
+            await pilot.press("escape")
+            await pilot.pause()
+            check("escape closes and queues nothing", not eng.jobs, eng.jobs)
+    finally:
+        avd.probe_playlist = real
+
+
+async def test_playlist_button():
+    print("playlist button")
+    app, eng, upd = make_app(tempfile.mkdtemp())
+    seen = []
+    real = avd.probe_playlist
+
+    def fake_probe(url):
+        seen.append(url)
+        return playlist_data(), None
+
+    avd.probe_playlist = fake_probe
+    try:
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause()
+            await pilot.press("a")
+            await pilot.pause()
+            check("add screen has a playlist button", app.screen.query_one("#playlist", avd.Button) is not None)
+            field = app.screen.query_one(avd.LinkInput)
+            field.value = "https://www.youtube.com/watch?v=X&list=PLabc"
+            await pilot.click("#playlist")
+            await pilot.pause(0.4)
+            check("a video+list link opens the picker on demand", isinstance(app.screen, avd.PlaylistScreen),
+                  type(app.screen).__name__)
+            check("and it probed the link typed in", seen and "list=PLabc" in seen[0], seen)
+            await pilot.press("n")
+            await pilot.pause()
+            await pilot.press("escape")
+            await pilot.pause()
+            check("back on the dashboard", not isinstance(app.screen, avd.PlaylistScreen))
+    finally:
+        avd.probe_playlist = real
+    app2, eng2, _ = make_app(tempfile.mkdtemp())
+    async with app2.run_test(size=(90, 30)) as pilot:
+        await pilot.pause()
+        app2.add_links("https://www.youtube.com/watch?v=X&list=PLabc")   # not a pure playlist
+        await pilot.pause(0.3)
+        check("video+list link downloads the video by default",
+              len(eng2.jobs) == 1 and eng2.jobs[0].url.startswith("https://www.youtube.com/watch"),
+              [j.url for j in eng2.jobs])
+
+
 def main():
     test_parse()
     asyncio.run(test_ui())
     asyncio.run(test_quit_confirm())
     asyncio.run(test_narrow())
+    asyncio.run(test_playlist_picker())
+    asyncio.run(test_playlist_edge_cases())
+    asyncio.run(test_playlist_button())
     return report("ui")
 
 

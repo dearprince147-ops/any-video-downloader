@@ -255,9 +255,62 @@ def test_limits():
         avd.MIN_FREE_MB = old_free
 
 
+def test_playlist():
+    print("playlist jobs")
+    tmp = tempfile.mkdtemp()
+    eng = engine_with(tmp, ["yt-dlp"])
+    jobs, _ = eng.add([f"https://youtu.be/{n}" for n in "abc"], playlist="Cool List")
+    check("job knows its playlist", [j.playlist for j in jobs] == ["Cool List"] * 3)
+    check("folder is the playlist folder", os.path.basename(eng.job_dir(jobs[0])) == "Cool List",
+          eng.job_dir(jobs[0]))
+    check("folder sits under Playlists", os.path.basename(os.path.dirname(eng.job_dir(jobs[0]))) == "Playlists",
+          eng.job_dir(jobs[0]))
+    check("position and total set", [(j.pl_index, j.pl_total) for j in jobs] == [(1, 3), (2, 3), (3, 3)],
+          [(j.pl_index, j.pl_total) for j in jobs])
+    check("output template goes into the playlist folder",
+          os.path.join("Playlists", "Cool List") in out_of(eng.build_cmd(jobs[0])), out_of(eng.build_cmd(jobs[0])))
+    check("audio inside a playlist still goes to the playlist folder",
+          os.path.join("Playlists", "Cool List") in out_of(eng.build_cmd(jobs[0])), "")
+    eng.save_queue()
+    saved = avd.load_json(avd.QUEUE_PATH, [])
+    check("playlist kept in the queue", [it.get("playlist") for it in saved] == ["Cool List"] * 3, saved[:1])
+    eng2 = avd.Engine(tempfile.mkdtemp(), 1, 720)
+    eng2.ytcmd, eng2.parked = ["yt-dlp"], saved
+    eng2.restore()
+    check("playlist restored", [j.playlist for j in eng2.jobs] == ["Cool List"] * 3)
+    check("restored job lands in the playlist folder",
+          os.path.join("Playlists", "Cool List") in eng2.job_dir(eng2.jobs[0]))
+    check("old queue entries without a playlist still work",
+          eng2.job_dir(avd.Job("x")) == os.path.join(eng2.out_dir, "Video"))
+
+
+def test_playlist_json():
+    print("playlist json shapes")
+    j = avd.parse_playlist_json
+    check("real dailymotion shape", j({"_type": "playlist", "title": "cats", "entries": []},
+                                       "u") == ("playlist", "cats", []))
+    check("bare url entries", j({"_type": "playlist", "title": "T", "entries": ["https://a", "https://b"]}, "u")
+          == ("playlist", "T", [{"url": "https://a", "title": "https://a", "id": "", "duration": None},
+                                 {"url": "https://b", "title": "https://b", "id": "", "duration": None}]),
+          j({"_type": "playlist", "title": "T", "entries": ["https://a"]}, "u"))
+    check("junk entries skipped", [e["url"] for e in j(
+        {"_type": "playlist", "entries": [None, 7, {"url": "https://ok"}, {"title": "no url"}]}, "u")[2]]
+        == ["https://ok"])
+    check("webpage_url is accepted", j({"_type": "playlist", "entries": [{"webpage_url": "https://w",
+                                                                            "title": "W"}]}, "u")[2][0]["url"]
+          == "https://w")
+    check("playlist_title is a fallback", j({"_type": "playlist", "playlist_title": "PT", "entries": []}, "u")[1]
+          == "PT")
+    check("not a dict at all", j(None, "https://asked") == ("video", "", []))
+    check("single video uses the asked url", j({"_type": "video", "title": "One"}, "https://asked")[2]
+          == [{"url": "https://asked", "title": "One", "id": "", "duration": None}])
+
+
 def main():
     test_quality_and_sort()
     test_audio()
+    test_playlist()
+    test_playlist_json()
     test_success()
     test_audio_download()
     test_failure_and_retry()

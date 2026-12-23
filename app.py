@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.1 - full-screen downloader for Termux / Linux.
+Any Video Downloader (AVD) v1.2 - full-screen downloader for Termux / Linux.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -14,7 +14,7 @@ In the app: paste a link anywhere or press a, s for settings, ? for all keys.
 import argparse, collections, importlib, importlib.util, itertools, json, locale, os, re
 import shutil, signal, subprocess, sys, threading, time
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.1"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.2"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 HOME = os.path.expanduser("~")
@@ -22,6 +22,10 @@ IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or bool(os.environ.get(
 UTF = "utf" in (getattr(sys.stdout, "encoding", None) or "").lower()
 
 APP_FOLDER = "Any Video Downloader"
+PLAYLISTS_DIR = "Playlists"
+MAX_PLAYLIST = 500                              # more than this and the picker gets unusable
+PLAYLIST_PATHS = ("/playlist", "/sets/", "/channel/", "/user/", "/c/", "/@", "/albums", "/album",
+                  "/show/", "/series/")
 DOWNLOADS = (os.path.join(HOME, "storage", "shared", "download") if IS_TERMUX
              else os.path.join(HOME, "Downloads"))
 OUT_DIR = os.environ.get("AVD_OUT_DIR") or os.path.join(DOWNLOADS, APP_FOLDER)
@@ -164,10 +168,10 @@ def res_label(res):
 
 
 # ---------------------------------------------------------------- dependencies
-def run_quiet(cmd, env=None):
+def run_quiet(cmd, env=None, timeout=900):
     """Run without touching the screen. Returns (ok, output)."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=900,
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
                            stdin=subprocess.DEVNULL, start_new_session=True, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         return False, str(e)
@@ -285,6 +289,64 @@ def read_clipboard():
     return None
 
 
+def is_pure_playlist(url):
+    """A link that is *only* a list of videos - safe to open the picker for without asking."""
+    u = url.lower()
+    if any(h in u for h in PLAYLIST_PATHS):
+        return True
+    return "list=" in u and "v=" not in u            # watch?v=X&list=Y is a video with a list attached
+
+
+def looks_like_playlist(url):
+    return any(h in url.lower() for h in (*PLAYLIST_PATHS, "list="))
+
+
+def safe_name(title):
+    """A playlist title that can be a folder name on any platform."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", str(title or ""))
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:60] or "Playlist"
+
+
+def parse_playlist_json(data, url):
+    """(kind, title, [{url, title, id, duration}]) out of yt-dlp's --flat-playlist JSON."""
+    if not isinstance(data, dict):
+        return "video", "", []
+    if data.get("_type") != "playlist":
+        single = data.get("webpage_url") or data.get("original_url") or url
+        return "video", data.get("title") or "", [{"url": single, "title": data.get("title") or single,
+                                                    "id": data.get("id") or "",
+                                                    "duration": data.get("duration")}]
+    entries = []
+    for e in data.get("entries") or []:
+        if isinstance(e, str):                      # a bare URL is a valid entry in some dumps
+            e = {"url": e}
+        if not isinstance(e, dict):
+            continue
+        link = e.get("url") or e.get("webpage_url")
+        if link:
+            entries.append({"url": link, "title": e.get("title") or link, "id": e.get("id") or "",
+                            "duration": e.get("duration")})
+    return "playlist", data.get("title") or data.get("playlist_title") or "", entries
+
+
+def probe_playlist(url):
+    """(json, error). One flat listing: no formats, no downloads, fast enough to wait for."""
+    cmd = ytdlp_cmd()
+    if not cmd:
+        return None, "yt-dlp isn't ready yet"
+    ok, out = run_quiet(list(cmd) + ["--flat-playlist", "--dump-single-json", "--no-warnings",
+                                     "--socket-timeout", "20", "--", url], timeout=120)
+    if not ok and "{" not in out:
+        last = [line for line in out.splitlines() if line.strip()][-1:] or ["failed"]
+        return None, clean(last[0].replace("ERROR:", "").strip())[:120]
+    start, end = out.find("{"), out.rfind("}")
+    try:
+        return json.loads(out[start:end + 1]), None
+    except ValueError:
+        return None, "Couldn't read the playlist listing"
+
+
 def latest_release(pkg):
     import gzip
     from urllib.request import Request, urlopen
@@ -363,9 +425,11 @@ def classify_failure(job, rc):
 class Job:
     _ids = itertools.count(1)
 
-    def __init__(self, url, title=None, res=DEFAULT_QUALITY, audio=False, fmt=None):
+    def __init__(self, url, title=None, res=DEFAULT_QUALITY, audio=False, fmt=None, playlist=None):
         self.res = res
         self.audio, self.fmt = audio, fmt
+        self.playlist = playlist          # folder name for a playlist batch
+        self.pl_index = self.pl_total = None
         self.duration = None
         self.id = next(Job._ids)
         self.url = url
@@ -426,7 +490,7 @@ class Engine:
         self.events.append((text, kind))
 
     # ---- queue management -------------------------------------------------
-    def add(self, urls, res=None, audio=False, fmt=None):
+    def add(self, urls, res=None, audio=False, fmt=None, playlist=None):
         added, dups = [], 0
         with self.lock:
             live = {j.url for j in self.jobs if j.state in UNFINISHED_STATES}
@@ -435,10 +499,13 @@ class Engine:
                     dups += 1
                     continue
                 j = Job(u, res=res or self.res, audio=audio,
-                        fmt=(fmt or self.audio_format) if audio else None)
+                        fmt=(fmt or self.audio_format) if audio else None, playlist=playlist)
                 self.jobs.append(j)
                 added.append(j)
                 live.add(u)
+            if playlist:
+                for n, j in enumerate(added, 1):
+                    j.pl_index, j.pl_total = n, len(added)
             self.dirty = True
         return added, dups
 
@@ -455,7 +522,8 @@ class Engine:
 
     def save_queue(self):
         with self.lock:
-            items = [{"url": j.url, "title": j.title, "res": j.res, "audio": j.audio, "fmt": j.fmt}
+            items = [{"url": j.url, "title": j.title, "res": j.res, "audio": j.audio, "fmt": j.fmt,
+                      "playlist": j.playlist}
                      for j in self.jobs if j.state in UNFINISHED_STATES]
             items += self.parked
             self.dirty = False
@@ -468,7 +536,8 @@ class Engine:
         items, self.parked, n = self.parked, [], 0
         for it in items:
             added, _ = self.add([it["url"]], res=it.get("res", LEGACY_QUALITY),
-                                audio=bool(it.get("audio")), fmt=it.get("fmt"))
+                                audio=bool(it.get("audio")), fmt=it.get("fmt"),
+                                playlist=it.get("playlist"))
             if added:
                 added[0].title, n = it.get("title"), n + 1
         self.dirty = True
@@ -566,6 +635,8 @@ class Engine:
 
     # ---- process handling ---------------------------------------------------------------
     def job_dir(self, j):
+        if j.playlist:
+            return os.path.join(self.out_dir, PLAYLISTS_DIR, j.playlist)
         return os.path.join(self.out_dir, "Audio" if j.audio else "Video")
 
     def build_cmd(self, j):
@@ -967,7 +1038,7 @@ from textual.binding import Binding                                         # no
 from textual.containers import Horizontal, Vertical, VerticalScroll        # noqa: E402
 from textual.screen import ModalScreen, Screen                              # noqa: E402
 from textual.theme import Theme                                             # noqa: E402
-from textual.widgets import Button, Input, Select, Static                           # noqa: E402
+from textual.widgets import Button, Input, Select, SelectionList, Static          # noqa: E402
 
 
 def lr(left, right, width):
@@ -1012,6 +1083,8 @@ def card_text(j, e, width, now):
     else:
         quality = j.quality or res_label(j.res)
     meta = ([fmt_eta(j.duration)] if j.duration else []) + [quality if width > 50 else quality.split()[0]]
+    if j.playlist:
+        meta.append(f"▸{j.playlist[:14]}" + (f" {j.pl_index}/{j.pl_total}" if j.pl_total and j.pl_total > 1 else ""))
     top = lr(Text(clean(j.title or short_url(j.url)), style=MUTED if s == "cancelled" else f"bold {TEXT}"),
              Text("  ".join(meta), style=MUTED), width)
     barw = width - 5
@@ -1145,24 +1218,148 @@ class AddScreen(ModalScreen):
             with Horizontal(classes="opts"):
                 yield Segmented([(False, "Video"), (True, "Audio")], False, self._pick)
                 yield Button("Paste", id="paste")
+                yield Button("Playlist", id="playlist")
             yield Static(f"{res_label(self.app.engine.res)}. Enter adds, Esc closes", classes="muted")
 
     def _pick(self, value):
         self.audio = value
 
     def on_button_pressed(self, event):
-        if event.button.id != "paste":
-            return
-        text = read_clipboard()
-        if not text:
-            self.notify("No clipboard here. On Termux: pkg install termux-api", severity="warning", timeout=5)
-            return
-        field = self.query_one(LinkInput)
-        field.value = " ".join([field.value.strip(), " ".join(text.split())]).strip()
-        field.focus()
+        if event.button.id == "paste":
+            text = read_clipboard()
+            if not text:
+                self.notify("No clipboard here. On Termux: pkg install termux-api", severity="warning", timeout=5)
+                return
+            field = self.query_one(LinkInput)
+            field.value = " ".join([field.value.strip(), " ".join(text.split())]).strip()
+            field.focus()
+        elif event.button.id == "playlist":
+            text = self.query_one(LinkInput).value.strip()
+            if not text:
+                self.notify("Paste a playlist link first", severity="warning", timeout=4)
+                return
+            self.dismiss(("playlist", text, self.audio))
 
     def on_input_submitted(self, event):
-        self.dismiss((event.value, self.audio))
+        self.dismiss(("links", event.value, self.audio))
+
+
+class PlaylistScreen(ModalScreen):
+    """Pick what to download out of a playlist. One --flat-playlist call fills the list."""
+    BINDINGS = [("escape", "dismiss"), Binding("a", "all"), Binding("n", "none")]
+
+    def __init__(self, url, audio=False):
+        super().__init__()
+        self.url, self.audio = url, audio
+        self.kind, self.pl_title, self.entries = "playlist", "", []
+        self.checked, self.have, self.shown = set(), set(), []
+
+    def compose(self):
+        with Vertical(classes="panel wide"):
+            yield Static("Playlist", classes="title")
+            yield Static("Reading the list…", id="plstatus", classes="muted")
+            yield Input(placeholder="Filter", id="plfilter")
+            yield SelectionList(id="pllist")
+            with Horizontal(classes="buttons"):
+                yield Button("All", id="all")
+                yield Button("None", id="none")
+                yield Button("Download", id="go", disabled=True)
+
+    def on_mount(self):
+        self.query_one("#plfilter").display = False
+        self.query_one("#pllist").display = False
+        self.run_worker(self._probe, thread=True, exclusive=True)
+
+    # ---- loading -----------------------------------------------------------
+    def _probe(self):
+        data, error = probe_playlist(self.url)
+        self.app.call_from_thread(self._loaded, data, error)
+
+    def _loaded(self, data, error):
+        if not self.is_mounted:                      # dismissed while we were fetching
+            return
+        status = self.query_one("#plstatus", Static)
+        if data is None:
+            status.update(Text(error or "Couldn't read that link", style=RED))
+            return
+        kind, title, entries = parse_playlist_json(data, self.url)
+        if not entries:
+            status.update(Text("Nothing to list here", style=RED))
+            return
+        self.kind, self.entries = kind, entries
+        self.pl_title = safe_name(title) if kind == "playlist" else ""
+        self.have = self._already_here()
+        dropped = max(0, len(self.entries) - MAX_PLAYLIST)
+        self.entries = self.entries[:MAX_PLAYLIST]
+        self.query_one("#plfilter").display = True
+        self.query_one("#pllist").display = True
+        self.query_one("#pllist").focus()          # picking first; the filter is one Tab away
+        self._build()
+        what = f"{self.pl_title} · " if self.pl_title else ""
+        more = f" (showing the first {MAX_PLAYLIST} of {MAX_PLAYLIST + dropped})" if dropped else ""
+        note = f" · {len(self.have)} already here" if self.have else ""
+        status.update(Text(f"{what}{len(self.entries)} to choose from{more}{note}. "
+                           "Space picks, a all, n none", style=MUTED))
+
+    def _already_here(self):
+        """Ids whose file already sits in the folder this batch will use."""
+        if self.kind != "playlist" or not self.pl_title:
+            return set()
+        try:
+            names = os.listdir(os.path.join(self.app.engine.out_dir, PLAYLISTS_DIR, self.pl_title))
+        except OSError:
+            return set()
+        return {found[-1] for found in (re.findall(r"\[([^\]]+)\]", name) for name in names) if found}
+
+    def _build(self):
+        query = self.query_one("#plfilter", Input).value.strip().lower()
+        rows = []
+        for i, e in enumerate(self.entries):
+            if query and query not in e["title"].lower():
+                continue
+            mark = "✓ " if e["id"] in self.have else ""
+            dur = f"  {fmt_eta(e['duration'])}" if e.get("duration") else ""
+            rows.append((f"{mark}{i + 1}. {clean(e['title'])[:60]}{dur}", i, i in self.checked))
+        self.shown = [i for i in range(len(self.entries))
+                        if not query or query in self.entries[i]["title"].lower()]
+        lst = self.query_one("#pllist", SelectionList)
+        lst.clear_options()
+        lst.add_options(rows)
+        if rows:
+            lst.highlighted = 0          # so space works straight away
+        self._count()
+
+    def _count(self):
+        button = self.query_one("#go", Button)
+        button.disabled = not self.checked
+        button.label = f"Download {len(self.checked)}" if self.checked else "Download"
+
+    # ---- picking -----------------------------------------------------------
+    def on_selection_list_selected_changed(self, event):
+        visible = {int(v) for v in event.selection_list.selected}
+        self.checked = (self.checked - set(self.shown)) | visible
+        self._count()
+
+    def on_input_changed(self, event):
+        if self.entries:
+            self._build()
+
+    def action_all(self):
+        self.checked |= set(self.shown)
+        self._build()
+
+    def action_none(self):
+        self.checked -= set(self.shown)
+        self._build()
+
+    def on_button_pressed(self, event):
+        if event.button.id == "all":
+            self.action_all()
+        elif event.button.id == "none":
+            self.action_none()
+        elif event.button.id == "go" and self.checked:
+            picked = [(self.entries[i]["url"], self.entries[i]["title"]) for i in sorted(self.checked)]
+            self.dismiss((self.kind, self.pl_title, picked, self.audio))
 
 
 class ConfirmScreen(ModalScreen):
@@ -1423,8 +1620,17 @@ class Dashboard(Screen):
 
     def action_add(self):
         def added(picked):
-            if picked and picked[0]:
-                self.app.add_links(picked[0], picked[1])
+            if not picked or not picked[1]:
+                return
+            mode, text, audio = picked
+            if mode == "playlist":
+                links = parse_links(text)[0]
+                if links:
+                    self.app.open_playlist(links[0], audio)
+                else:
+                    self.notify("That isn't a link", severity="warning", timeout=3)
+            else:
+                self.app.add_links(text, audio)
         self.app.push_screen(AddScreen(), added)
 
     def action_settings(self):
@@ -1525,6 +1731,11 @@ Segmented { width: auto; height: 1; }
 .opts Segmented { width: auto; }
 .opts Button { margin: 0 0 0 1; min-width: 8; }
 #quality { width: 100%; }
+.panel.wide { width: 76; height: 80%; }
+#plfilter { margin-top: 1; }
+#pllist { height: 1fr; margin-top: 1; }
+SelectionList > .selection-list--button { color: #6b6f7d; }
+SelectionList > .selection-list--button-selected { color: $primary; text-style: bold; }
 """
 
 
@@ -1580,7 +1791,8 @@ class AVD(App):
 
     def add_links(self, text, audio=False):
         good, bad = parse_links(text)
-        added, dups = self.engine.add(good, audio=audio)
+        lists = [u for u in good if is_pure_playlist(u)]
+        added, dups = self.engine.add([u for u in good if u not in lists], audio=audio)
         if added:
             what = f"as {self.engine.audio_format}" if audio else f"at {res_label(self.engine.res)}"
             self.notify(f"Added {len(added)} {what}", timeout=3)
@@ -1588,8 +1800,32 @@ class AVD(App):
             self.dash.select(added[0])
         if dups:
             self.notify("Already in the list", severity="warning", timeout=3)
-        if bad and not added:
+        if lists:
+            if len(lists) > 1:
+                self.notify("One playlist at a time - opening the first", severity="warning", timeout=4)
+            self.open_playlist(lists[0], audio)
+        elif bad and not added:
             self.notify(f"That isn't a link: {bad[0][:30]}", severity="warning", markup=False)
+
+    def open_playlist(self, url, audio=False):
+        """Read a playlist in the background, then ask what to take from it."""
+        def picked(result):
+            if not result:
+                return
+            kind, title, items, want_audio = result
+            urls = [u for u, _ in items]
+            if kind == "video":
+                jobs, _ = self.engine.add(urls, audio=want_audio)
+                if jobs:
+                    self.notify("That link is one video, not a playlist", timeout=4)
+            else:
+                jobs, _ = self.engine.add(urls, audio=want_audio, playlist=title)
+                if jobs:
+                    self.notify(f"Added {len(jobs)} from {title}", timeout=4)
+            if jobs:
+                self.dash.sync()
+                self.dash.select(jobs[0])
+        self.push_screen(PlaylistScreen(url, audio), picked)
 
     def _store(self, key, value):
         self.settings[key] = value
