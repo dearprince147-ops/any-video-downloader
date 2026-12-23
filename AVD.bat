@@ -4,6 +4,8 @@ rem Double-click this, or run:  AVD.bat [links...]  from cmd / PowerShell.
 rem First run: if Python is missing it is installed automatically (winget).
 setlocal EnableExtensions
 cd /d "%~dp0"
+set "APP_DIR=%~dp0"
+call :install_path_entry %1
 
 call :find_python
 if not defined PY (
@@ -23,8 +25,13 @@ if not defined PY (
   exit /b 1
 )
 
+if /i "%~1"=="--quiet" goto :run_quiet
 %PY% app.py %*
 if errorlevel 1 pause
+exit /b 0
+
+:run_quiet
+%PY% app.py
 exit /b 0
 
 :find_python
@@ -81,4 +88,28 @@ if defined PY exit /b 0
 echo Installing Python %1 with winget...
 winget install --id Python.Python.%1 --exact --source winget %2 --accept-package-agreements --accept-source-agreements --silent
 call :find_python
+exit /b 0
+
+rem ============================================================
+rem  Create an "avd" command in the per-user PATH.
+rem  Uses %LOCALAPPDATA%\Microsoft\WindowsApps, which already
+rem  exists on every user's PATH - so no admin, no PATH edits.
+rem  Silent on every run after the first.
+rem ============================================================
+:install_path_entry
+set "SHIM_DIR=%LOCALAPPDATA%\Microsoft\WindowsApps"
+if not exist "%SHIM_DIR%" mkdir "%SHIM_DIR%" 2>nul
+if not exist "%SHIM_DIR%" exit /b 0
+if exist "%SHIM_DIR%\avd.cmd" (
+  > "%SHIM_DIR%\avd.cmd" echo @echo off
+  >>"%SHIM_DIR%\avd.cmd" echo call "%APP_DIR%AVD.bat" --quiet
+  exit /b 0
+)
+if /i "%~1"=="--quiet" exit /b 0
+> "%SHIM_DIR%\avd.cmd" echo @echo off
+>>"%SHIM_DIR%\avd.cmd" echo call "%APP_DIR%AVD.bat" --quiet
+if exist "%SHIM_DIR%\avd.cmd" (
+  echo.
+  echo Tip: type "avd" in any terminal or in Win+R to start Any Video Downloader.
+)
 exit /b 0

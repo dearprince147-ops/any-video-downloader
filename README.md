@@ -93,6 +93,10 @@ ffmpeg is installed automatically too if it is missing (`winget install Gyan.FFm
 or a static ffmpeg build downloaded into the app's own `bin` folder when winget is
 unavailable). If something still can't be found, the app tells you exactly what to run.
 
+The first run also installs an **`avd` command** in your user folder
+(`%LOCALAPPDATA%\Microsoft\WindowsApps\avd.cmd`, already on PATH — no admin needed),
+so after that you can type `avd` in any terminal or in Win+R to start the app.
+
 Prefer a terminal? From PowerShell or cmd:
 
 ```bat
@@ -165,6 +169,7 @@ python app.py --no-update     # skip the daily check
 | **v1.3** | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging (`pyproject.toml`, `avd` command, `AVD.bat`) |
 | **v1.4** | YouTube player-client rotation + 403/429 retries, EJS/JS runtimes, patient network settings, staggered starts, portrait/Shorts labels, unavailable playlist entries skipped, CLI links go through the picker, richer error hints |
 | **v1.5** | optional max-compatibility re-encode, embed metadata/chapters, embed cover art; Windows ffmpeg auto-install and official Python installer fallback |
+| **v1.6** | Windows `avd` command shim in the user PATH (installed by `AVD.bat`, like the yt app's `yt` command) |
 
 ## Development
 

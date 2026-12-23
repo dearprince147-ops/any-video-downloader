@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.5 - full-screen downloader for Termux, Linux, macOS and Windows.
+Any Video Downloader (AVD) v1.6 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -16,7 +16,7 @@ import argparse, collections, importlib, importlib.util, itertools, json, locale
 import shutil, signal, subprocess, sys, threading, time
 from urllib.parse import urlparse
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.5"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.6"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 IS_WINDOWS = sys.platform.startswith("win")

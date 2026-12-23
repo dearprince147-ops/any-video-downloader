@@ -186,6 +186,22 @@ def test_windows_launcher():
     check("re-checks after installing", low.count("call :find_python") >= 3)
     check("runs the app with the arguments", "%py% app.py %*" in low)
 
+    print("avd command shim")
+    check("uses the per-user WindowsApps folder",
+          "%localappdata%\\microsoft\\windowsapps" in low and "avd.cmd" in low)
+    check("creates the shim folder if missing", 'mkdir "%shim_dir%"' in low)
+    check("writes a shim that calls AVD.bat --quiet", low.count('avd.bat" --quiet') >= 2)
+    check("the shim is refreshed every run (folder may move)",
+          low.count('>>"%shim_dir%\\avd.cmd" echo call') >= 2)
+    check("recognises --quiet before launching",
+          'if /i "%~1"=="--quiet" goto :run_quiet' in low)
+    check("a quiet run gets no extra arguments", ":run_quiet\r\n%py% app.py\r\n" in low)
+    quiet_block = text.split("\r\n:run_quiet\r\n", 1)[1].split("\r\n:install_path_entry\r\n", 1)[0]
+    check("a quiet run never pauses", "pause" not in quiet_block.lower(), quiet_block)
+    check("the first run tells the user about the avd command", 'type "avd"' in low)
+    check("does not recreate the shim on a quiet run",
+          'if /i "%~1"=="--quiet" exit /b 0' in low)
+
 
 def test_windows_ffmpeg_install():
     print("windows ffmpeg auto-install")
