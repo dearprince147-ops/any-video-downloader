@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.2 - full-screen downloader for Termux / Linux.
+Any Video Downloader (AVD) v1.3 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
+  python app.py -q best        the highest the site has (360..2160 or best)
   python app.py --update       update yt-dlp now
   python app.py --no-update    skip the daily update
 
@@ -14,26 +15,43 @@ In the app: paste a link anywhere or press a, s for settings, ? for all keys.
 import argparse, collections, importlib, importlib.util, itertools, json, locale, os, re
 import shutil, signal, subprocess, sys, threading, time
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.2"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.3"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
+IS_WINDOWS = sys.platform.startswith("win")
 HOME = os.path.expanduser("~")
 IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or bool(os.environ.get("TERMUX_VERSION"))
 UTF = "utf" in (getattr(sys.stdout, "encoding", None) or "").lower()
+
+def resolve_paths(is_termux, is_windows, home, appdata=None):
+    """The default folders for a platform: (downloads, output dir, config dir)."""
+    downloads = (os.path.join(home, "storage", "shared", "download") if is_termux
+                 else os.path.join(home, "Downloads"))
+    out_dir = os.path.join(downloads, APP_FOLDER)
+    conf_dir = (os.path.join(appdata or os.path.join(home, "AppData", "Roaming"), "anyvideodownloader")
+                if is_windows else os.path.join(home, ".config", "anyvideodownloader"))
+    return downloads, out_dir, conf_dir
+
+
+def ffmpeg_hint(is_termux=IS_TERMUX, is_windows=IS_WINDOWS):
+    if is_termux:
+        return "pkg install ffmpeg"
+    if is_windows:
+        return "winget install ffmpeg  (or: choco install ffmpeg)"
+    return "install it first, e.g. sudo apt install ffmpeg  /  brew install ffmpeg"
+
 
 APP_FOLDER = "Any Video Downloader"
 PLAYLISTS_DIR = "Playlists"
 MAX_PLAYLIST = 500                              # more than this and the picker gets unusable
 PLAYLIST_PATHS = ("/playlist", "/sets/", "/channel/", "/user/", "/c/", "/@", "/albums", "/album",
                   "/show/", "/series/")
-DOWNLOADS = (os.path.join(HOME, "storage", "shared", "download") if IS_TERMUX
-             else os.path.join(HOME, "Downloads"))
-OUT_DIR = os.environ.get("AVD_OUT_DIR") or os.path.join(DOWNLOADS, APP_FOLDER)
-CONF_DIR = os.environ.get("AVD_HOME") or os.path.join(HOME, ".config", "anyvideodownloader")
+DOWNLOADS, _OUT_DIR, _CONF_DIR = resolve_paths(IS_TERMUX, IS_WINDOWS, HOME, os.environ.get("APPDATA"))
+OUT_DIR = os.environ.get("AVD_OUT_DIR") or _OUT_DIR
+CONF_DIR = os.environ.get("AVD_HOME") or _CONF_DIR
 SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
 QUEUE_PATH = os.path.join(CONF_DIR, "queue.json")
 LOG_PATH = os.path.join(CONF_DIR, "avd.log")
-
 QUALITIES, DEFAULT_QUALITY, LEGACY_QUALITY = (360, 480, 720, 1080, 1440, 2160), 720, 1080
 BEST = "best"                                   # no resolution cap: whatever the site has
 AUDIO_FORMATS = ("mp3", "wav", "keep")         # mp3/wav convert, keep = no re-encode
@@ -197,6 +215,8 @@ def pip_install(*pkgs):
     ok, out = run_quiet(cmd)
     if not ok and "externally-managed" in out.lower():
         ok, out = run_quiet(cmd + ["--break-system-packages"])
+    if not ok and not IS_TERMUX:        # a locked-down system Python: the user folder is always writable
+        ok, out = run_quiet(cmd + ["--user"])
     if not ok:
         log("pip failed: " + out[-800:])
     return ok
@@ -276,7 +296,8 @@ def read_clipboard():
     """Whatever this platform offers to read the clipboard. None when nothing can."""
     for cmd in (("termux-clipboard-get",), ("wl-paste", "-n"),
                 ("xclip", "-selection", "clipboard", "-o"), ("xsel", "--clipboard", "--output"),
-                ("powershell", "-NoProfile", "-Command", "Get-Clipboard"), ("pbpaste",)):
+                ("powershell", "-NoProfile", "-Command", "Get-Clipboard"),
+                ("pwsh", "-NoProfile", "-Command", "Get-Clipboard"), ("pbpaste",)):
         if not shutil.which(cmd[0]):
             continue
         try:
@@ -377,7 +398,7 @@ def ensure_storage(out_dir):
         os.remove(probe)
         return out_dir, None
     except OSError as e:
-        fallback = os.path.join(HOME, "downloads")
+        fallback = os.path.join(HOME, "downloads" if IS_TERMUX else "Downloads")
         os.makedirs(fallback, exist_ok=True)
         return fallback, f"Can't write to {out_dir} ({e.strerror}). Saving to {fallback}"
 
@@ -415,7 +436,8 @@ def classify_failure(job, rc):
         if re.search(pat, text):
             return msg + (UPDATE_HINT if hint else ""), raw, False
     if rc is not None and rc < 0:
-        return f"yt-dlp was killed (signal {-rc}); Android may have stopped it", raw, True
+        why = "; Android may have stopped it" if IS_TERMUX else ""
+        return f"yt-dlp was killed (signal {-rc}){why}", raw, True
     if TRANSIENT_RE.search(text):
         return "Network problem", raw, True
     return raw[:80], raw, False
@@ -702,6 +724,18 @@ class Engine:
             return
 
         def run():
+            if IS_WINDOWS:          # no killpg/SIGKILL there: taskkill takes the whole tree
+                try:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                return
             for sig, wait in ((signal.SIGINT, 5), (signal.SIGTERM, 4), (signal.SIGKILL, 3)):
                 try:
                     os.killpg(proc.pid, sig)
@@ -935,14 +969,16 @@ def prepare(engine, updater, settings, mode):
         engine.status, engine.installing = text, True
     try:
         if not shutil.which("ffmpeg"):
-            step("Installing ffmpeg (first run)…")
-            pkg_install("ffmpeg")
+            if IS_TERMUX:
+                step("Installing ffmpeg (first run)…")
+                pkg_install("ffmpeg")
             if not shutil.which("ffmpeg"):
-                engine.blocker = "ffmpeg is missing. Run: pkg install ffmpeg"
+                engine.blocker = f"ffmpeg is missing. Run: {ffmpeg_hint()}"
                 return
         if not find_js_runtime():
-            step("Installing nodejs for YouTube…")
-            pkg_install("nodejs")
+            if IS_TERMUX:
+                step("Installing nodejs for YouTube…")
+                pkg_install("nodejs")
             if not find_js_runtime():
                 engine.event("No JavaScript runtime: YouTube may fail", "warn")
         if ytdlp_cmd() is None:
@@ -950,7 +986,8 @@ def prepare(engine, updater, settings, mode):
             if importlib.util.find_spec("pip") is None:
                 pkg_install("python-pip")
             if not install_ytdlp() or ytdlp_cmd() is None:
-                engine.blocker = "Couldn't install yt-dlp. Check your internet and restart"
+                engine.blocker = ("Couldn't install yt-dlp. Check your internet and restart" if IS_TERMUX else
+                                  "Couldn't install yt-dlp. Run: pip install yt-dlp, then restart")
                 return
             updater.current = installed_version()
             settings["last_update"] = time.time()
@@ -991,7 +1028,7 @@ def ensure_textual():
     if importlib.util.find_spec("pip") is None:
         pkg_install("python-pip")
     if not pip_install(TEXTUAL_SPEC):
-        sys.exit(f"Could not install Textual. Check your internet, or run: pip install '{TEXTUAL_SPEC}'")
+        sys.exit(f"Could not install Textual. Check your internet, or run: pip install \"{TEXTUAL_SPEC}\"")
     importlib.invalidate_caches()
     if importlib.util.find_spec("textual") is None and not os.environ.get("AVD_REEXEC"):
         os.environ["AVD_REEXEC"] = "1"
@@ -1689,13 +1726,20 @@ class Dashboard(Screen):
 
     def action_open(self):
         j = self.selected
-        opener = shutil.which("termux-open") or shutil.which("xdg-open")
-        if j and j.state == "done" and j.final_path and os.path.isfile(j.final_path):
-            if opener:
-                subprocess.Popen([opener, j.final_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-            else:
-                self.notify("No app found to open it", severity="warning")
+        if not (j and j.state == "done" and j.final_path and os.path.isfile(j.final_path)):
+            return
+        if hasattr(os, "startfile"):                       # Windows
+            try:
+                os.startfile(j.final_path)
+            except OSError as e:
+                self.notify(f"Couldn't open it: {e.strerror}", severity="warning")
+            return
+        opener = shutil.which("termux-open") or shutil.which("xdg-open") or shutil.which("open")
+        if opener:
+            subprocess.Popen([opener, j.final_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            self.notify("No app found to open it", severity="warning")
 
 
 CSS = """
@@ -1759,8 +1803,14 @@ class AVD(App):
                                   surface=PANEL, panel=RAISED, success=GREEN, warning=AMBER, error=RED))
         self.theme = "avd"
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGHUP):
-            loop.add_signal_handler(sig, self.exit)
+        for name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, name, None)            # SIGHUP is POSIX only
+            if sig is None:
+                continue
+            try:
+                loop.add_signal_handler(sig, self.exit)
+            except (NotImplementedError, RuntimeError):   # asyncio can't do signals on Windows
+                pass
         if self.warning:
             self.notify(self.warning, severity="warning", markup=False)
         self.setup_thread = threading.Thread(

@@ -60,31 +60,51 @@ python app.py
 ```
 
 The app installs/updates yt-dlp itself on first run and asks for storage permission
-once. Downloads land in `~/storage/shared/download/Any Video Downloader/`.
+once. For the **Paste** button also install `termux-api` *and* the Termux:API app
+(`pkg install termux-api`).
 
-### Linux
+### Linux / macOS
 
-Same thing: `ffmpeg` from your distro (or already installed), then
-`pip install "textual>=8.2,<9"` and `python3 app.py`.
+```sh
+# Debian/Ubuntu: sudo apt install ffmpeg   •   Arch: sudo pacman -S ffmpeg
+# macOS: brew install ffmpeg
+pip install "textual>=8.2,<9"
+python3 app.py
+```
 
-### Windows — experimental
+### Windows
 
-The UI works, but the install/update paths are Termux-shaped today (v1.3 fixes
-that). You need Python 3.9+, [ffmpeg](https://ffmpeg.org/download.html) and
-yt-dlp (`pip install yt-dlp`) on your `PATH`, then:
+Needs Python 3.9+ and ffmpeg on your `PATH` (`winget install ffmpeg`, or download
+from https://ffmpeg.org/download.html). Then either double-click **`AVD.bat`**, or from
+PowerShell / cmd:
 
 ```bat
 py app.py
 ```
 
+Windows Terminal (or PowerShell 7) is recommended for truecolor and clean emoji.
+Textual + yt-dlp still install themselves into your Python on first run.
+
+### Anywhere: install as a command
+
+`pyproject.toml` and `avd_cli.py` are included, so you can install it like a normal
+Python tool (Termux, Linux, macOS, Windows):
+
+```sh
+pipx install .          # or: pip install .
+```
+
+That adds an `avd` command which runs exactly the same app (`avd`, `avd LINK`,
+`avd -q best`).
+
 ## Where things are saved
 
 | | |
 |---|---|
-| Downloads | `~/storage/shared/download/Any Video Downloader/{Video,Audio}/` (Termux), `~/Downloads/Any Video Downloader/{Video,Audio}/` (Linux/Windows) |
+| Downloads | `~/storage/shared/download/Any Video Downloader/{Video,Audio}/` (Termux), `~/Downloads/Any Video Downloader/{Video,Audio}/` (Linux/macOS/Windows) |
 | Playlists | `…/Any Video Downloader/Playlists/<playlist title>/` |
-| Settings | `~/.config/anyvideodownloader/settings.json` (`%APPDATA%` on Windows, v1.3) |
-| Queue | `~/.config/anyvideodownloader/queue.json` |
+| Settings | `~/.config/anyvideodownloader/settings.json` (`%APPDATA%\anyvideodownloader\` on Windows) |
+| Queue | `~/.config/anyvideodownloader/queue.json` (same config folder) |
 | Log | `~/.config/anyvideodownloader/avd.log` |
 
 `-o DIR` overrides the folder for a run. `AVD_HOME` / `AVD_OUT_DIR` environment
@@ -114,6 +134,9 @@ python app.py --no-update     # skip the daily check
   or `keep original` (`m4a`) is almost always what you want; wav is for extracting
   from something that was already lossless.
 - Live streams, subtitles and browser cookies are not in yet.
+- **Windows is new and less battle-tested than Termux/Linux.** The Windows-only code
+  paths (paths, stop process, open file, missing signal handlers) are covered by
+  simulated tests, not by a real Windows machine yet — please report anything odd.
 
 ## Roadmap
 
@@ -122,12 +145,12 @@ python app.py --no-update     # skip the daily check
 | v1.0 | the first Textual release |
 | **v1.1** | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
 | **v1.2** | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
-| v1.3 | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging |
+| **v1.3** | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging (`pyproject.toml`, `avd` command, `AVD.bat`) |
 
 ## Development
 
 ```sh
-./check.sh          # compile + lint + engine tests + UI tests
+./check.sh          # compile + lint + engine tests + UI tests + platform tests + stress
 ```
 
 The tests use a fake `yt-dlp` that speaks the same progress protocol, so the whole

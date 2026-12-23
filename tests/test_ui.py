@@ -3,7 +3,7 @@
 import asyncio, os, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from testlib import avd, check, report, OUT
+from testlib import avd, check, report
 
 avd.prepare = lambda *a, **k: None          # no first-run installs during the test
 

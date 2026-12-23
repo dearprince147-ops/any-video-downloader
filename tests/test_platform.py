@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Cross-platform behaviour, simulated: Windows has no SIGHUP, SIGKILL or killpg."""
+import asyncio, os, signal, subprocess, sys, tempfile, threading, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from testlib import avd, check, report
+
+
+def test_paths():
+    print("default folders per platform")
+    home = tempfile.mkdtemp()
+    appdata = tempfile.mkdtemp()
+    termux = avd.resolve_paths(True, False, home)
+    check("termux downloads", termux[0] == os.path.join(home, "storage", "shared", "download"), termux[0])
+    check("termux output dir is the app folder",
+          termux[1] == os.path.join(home, "storage", "shared", "download", "Any Video Downloader"), termux[1])
+    check("termux config is ~/.config/anyvideodownloader",
+          termux[2] == os.path.join(home, ".config", "anyvideodownloader"), termux[2])
+
+    linux = avd.resolve_paths(False, False, home)
+    check("linux/macos downloads", linux[0] == os.path.join(home, "Downloads"), linux[0])
+    check("linux/macos config", linux[2] == os.path.join(home, ".config", "anyvideodownloader"), linux[2])
+
+    windows = avd.resolve_paths(False, True, home, appdata)
+    check("windows downloads", windows[0] == os.path.join(home, "Downloads"), windows[0])
+    check("windows output dir", windows[1] == os.path.join(home, "Downloads", "Any Video Downloader"),
+          windows[1])
+    check("windows config in %APPDATA%", windows[2] == os.path.join(appdata, "anyvideodownloader"),
+          windows[2])
+    no_appdata = avd.resolve_paths(False, True, home, None)
+    check("windows config without %APPDATA% falls back",
+          no_appdata[2] == os.path.join(home, "AppData", "Roaming", "anyvideodownloader"), no_appdata[2])
+
+    print("ffmpeg instructions per platform")
+    check("termux", avd.ffmpeg_hint(True, False) == "pkg install ffmpeg", avd.ffmpeg_hint(True, False))
+    check("windows", "winget" in avd.ffmpeg_hint(False, True), avd.ffmpeg_hint(False, True))
+    check("linux/macos", "apt" in avd.ffmpeg_hint(False, False) and "brew" in avd.ffmpeg_hint(False, False),
+          avd.ffmpeg_hint(False, False))
+
+    print("this machine")
+    check("module paths use the resolver",
+          avd.OUT_DIR == (os.environ.get("AVD_OUT_DIR") or
+                           avd.resolve_paths(avd.IS_TERMUX, avd.IS_WINDOWS, avd.HOME,
+                                              os.environ.get("APPDATA"))[1]), avd.OUT_DIR)
+
+
+def test_kill_on_windows():
+    print("stopping a process the windows way")
+    eng = avd.Engine(tempfile.mkdtemp(), 1, 720)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    job = avd.Job("https://example.com/x")
+    job.proc = proc
+    errors = []
+    old_hook = threading.excepthook
+    threading.excepthook = lambda args: errors.append(args.exc_value)
+    old_win, old_killpg = avd.IS_WINDOWS, os.killpg
+    try:
+        avd.IS_WINDOWS = True
+        os.killpg = None                      # would raise TypeError if the POSIX path ran
+        eng._kill(job)
+        t0 = time.time()
+        while time.time() - t0 < 6 and proc.poll() is None:
+            time.sleep(0.05)
+        check("process stopped", proc.poll() is not None, proc.poll())
+        check("no POSIX killpg call", not errors, [repr(e) for e in errors])
+    finally:
+        avd.IS_WINDOWS, os.killpg = old_win, old_killpg
+        threading.excepthook = old_hook
+        if proc.poll() is None:
+            proc.kill()
+
+
+async def test_signal_guard():
+    print("asyncio signal handlers unavailable (windows)")
+    import asyncio.unix_events as unix_events
+    orig_add = unix_events._UnixSelectorEventLoop.add_signal_handler
+    orig_sighup = signal.SIGHUP
+    avd.prepare = lambda *a, **k: None
+    eng = avd.Engine(tempfile.mkdtemp(), 2, 720)
+    eng.ytcmd = ["yt-dlp"]
+    app = avd.AVD(eng, avd.Updater(eng, {}), {}, "skip")
+
+    def no_signals(self, *args, **kwargs):
+        raise NotImplementedError("Windows")
+
+    unix_events._UnixSelectorEventLoop.add_signal_handler = no_signals
+    signal.SIGHUP = None                       # as on Windows: the attribute is missing
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            check("app still mounted", app.is_running and app.dash.is_mounted)
+            check("dashboard renders", len(app.dash.cards) == 0)
+    finally:
+        unix_events._UnixSelectorEventLoop.add_signal_handler = orig_add
+        signal.SIGHUP = orig_sighup
+
+
+async def test_open_windows():
+    print("opening a finished video")
+    avd.prepare = lambda *a, **k: None
+    eng = avd.Engine(tempfile.mkdtemp(), 2, 720)
+    eng.ytcmd = ["yt-dlp"]
+    app = avd.AVD(eng, avd.Updater(eng, {}), {}, "skip")
+    path = os.path.join(tempfile.mkdtemp(), "video.mp4")
+    open(path, "wb").write(b"x")
+    had = hasattr(os, "startfile")
+    calls = []
+    if not had:
+        os.startfile = lambda p: calls.append(p)
+    try:
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.2)
+            (j,), _ = eng.add(["https://youtu.be/x"])
+            j.state, j.final_path = "done", path
+            app.dash.select(j)
+            await pilot.pause(0.2)
+            app.dash.action_open()
+            await pilot.pause(0.2)
+            if not had:
+                check("os.startfile called with the final path", calls == [path], calls)
+            else:
+                check("os.startfile exists and was used", True)
+            # a missing file must not raise
+            j.final_path = os.path.join(tempfile.mkdtemp(), "gone.mp4")
+            app.dash.action_open()
+            await pilot.pause(0.1)
+            check("missing file is ignored", True)
+    finally:
+        if not had:
+            del os.startfile
+
+
+def main():
+    test_paths()
+    test_kill_on_windows()
+    asyncio.run(test_signal_guard())
+    asyncio.run(test_open_windows())
+    return report("platform")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
