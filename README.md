@@ -160,7 +160,6 @@ python app.py --no-update     # skip the daily check
 
 - **No cookie / sign-in support yet.** YouTube in particular increasingly asks for
   "confirm you're not a bot"; when that happens the app tells you what it saw.
-  Cookies are on the roadmap once there's demand.
 - **4K/1440p is AV1 or VP9 + AAC.** No streaming site serves H.264 above 1080p, so
   above that resolution the file needs a device that decodes AV1/VP9 (most phones and
   modern players do; old TVs and some editors don't). Up to 1080p you get H.264 + AAC
@@ -172,30 +171,6 @@ python app.py --no-update     # skip the daily check
 - **Windows is new and less battle-tested than Termux/Linux.** The Windows-only code
   paths (paths, stop process, open file, missing signal handlers) are covered by
   simulated tests, not by a real Windows machine yet — please report anything odd.
-
-## Roadmap
-
-| Version | Contents |
-|---|---|
-| v1.0 | the first Textual release |
-| **v1.1** | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
-| **v1.2** | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
-| **v1.3** | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging (`pyproject.toml`, `avd` command, `AVD.bat`) |
-| **v1.4** | YouTube player-client rotation + 403/429 retries, EJS/JS runtimes, patient network settings, staggered starts, portrait/Shorts labels, unavailable playlist entries skipped, CLI links go through the picker, richer error hints |
-| **v1.5** | optional max-compatibility re-encode, embed metadata/chapters, embed cover art; Windows ffmpeg auto-install and official Python installer fallback |
-| **v1.6** | Windows `avd` command shim in the user PATH (installed by `AVD.bat`, like the yt app's `yt` command) |
-| **v1.7** | README screenshots; playlist checkbox styling (selected rows show a filled box) |
-
-## Development
-
-```sh
-./check.sh          # compile + lint + engine tests + UI tests + platform tests + stress
-```
-
-The tests use a fake `yt-dlp` that speaks the same progress protocol, so the whole
-engine (start → parse → merge → done, retries, pause/cancel, queue restore, folder
-limits) is exercised without touching the network. The UI is driven through
-Textual's pilot in a real 90×26 and 32×18 terminal.
 
 ## Credits
 

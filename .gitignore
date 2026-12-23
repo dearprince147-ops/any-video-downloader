@@ -1,8 +1,10 @@
-# never publish: dev copy, legacy lineage, personal notes, backups
+# never publish: dev copy, legacy lineage, personal notes, backups, dev tooling
 app.dev.py
 old/
 upgrades.txt
 upgrades-plan.md
+tests/
+check.sh
 *.bak
 *.orig
 __pycache__/
