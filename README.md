@@ -74,9 +74,17 @@ python3 app.py
 
 ### Windows
 
-Needs Python 3.9+ and ffmpeg on your `PATH` (`winget install ffmpeg`, or download
-from https://ffmpeg.org/download.html). Then either double-click **`AVD.bat`**, or from
-PowerShell / cmd:
+Just double-click **`AVD.bat`**. It looks for Python (the `py` launcher, `python` on
+`PATH`, or a standard install folder) and, if none is found, installs it for you on
+first run: `winget` first (per-user, so no admin prompt; then normal), Chocolatey if
+there is no winget, and if neither exists it opens
+https://www.python.org/downloads/windows/. The first run needs internet.
+
+ffmpeg is also needed: `winget install ffmpeg` (or download it from
+https://ffmpeg.org/download.html and add it to your `PATH`). If it is missing, the app
+tells you exactly what to run.
+
+Prefer a terminal? From PowerShell or cmd:
 
 ```bat
 py app.py

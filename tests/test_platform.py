@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cross-platform behaviour, simulated: Windows has no SIGHUP, SIGKILL or killpg."""
-import asyncio, os, signal, subprocess, sys, tempfile, threading, time
+import asyncio, os, re, signal, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from testlib import avd, check, report
@@ -130,8 +130,49 @@ async def test_open_windows():
             del os.startfile
 
 
+def test_windows_launcher():
+    print("AVD.bat launcher")
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "AVD.bat")
+    raw = open(path, "rb").read()
+    check("bat file is CRLF only", raw.count(b"\n") > 0 and raw.count(b"\n") == raw.count(b"\r\n"),
+          (raw.count(b"\n"), raw.count(b"\r\n")))
+    try:
+        text, ok_ascii = raw.decode("ascii"), True
+    except UnicodeDecodeError:
+        text, ok_ascii = raw.decode("utf-8", "replace"), False
+    check("bat file is plain ASCII", ok_ascii)
+    low = text.lower()
+    lines = text.split("\r\n")
+    labels = {line[1:].split()[0].lower() for line in lines if line.startswith(":")}
+    refs = set()
+    for line in lines:
+        for m in re.finditer(r"\b(?:call|goto)\s+:([A-Za-z0-9_]+)", line, re.I):
+            refs.add(m.group(1).lower())
+    check("every goto/call target exists", not (refs - labels), sorted(refs - labels))
+    depth = 0
+    for line in lines:
+        if not line.strip().lower().startswith("rem"):
+            s = re.sub(r'"[^"]*"', "", line)
+            depth += s.count("(") - s.count(")")
+    check("parentheses balanced", depth == 0, depth)
+    check("checks for the python launcher", "py -3 --version" in low)
+    check("checks python.exe on PATH", "where python" in low)
+    check("ignores the Microsoft Store placeholder", "\\windowsapps\\python.exe" in low)
+    check("tries python versions newest first", "for %%v in (3.14 3.13 3.12 3.11)" in low)
+    check("installs python with winget", "winget install --id python.python.%1" in low)
+    check("tries per-user first (no admin prompt)", "--scope user" in low)
+    check("accepts winget agreements (unattended)", low.count("--accept-source-agreements") >= 1)
+    check("finds python installed moments ago (PATH not refreshed)",
+          "%localappdata%\\programs\\python\\python3*" in low)
+    check("falls back to Chocolatey", "choco install python" in low)
+    check("falls back to the download page", "python.org/downloads" in low)
+    check("re-checks after installing", low.count("call :find_python") >= 3)
+    check("runs the app with the arguments", "%py% app.py %*" in low)
+
+
 def main():
     test_paths()
+    test_windows_launcher()
     test_kill_on_windows()
     asyncio.run(test_signal_guard())
     asyncio.run(test_open_windows())
