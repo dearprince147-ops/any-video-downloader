@@ -29,10 +29,12 @@ def test_parse():
     check("quality label", job.quality == "1080p h264", job.quality)
     check("kind from codecs", job.kind == "both", job.kind)
     check("title cleaned", job.title == 'Some | Video: "Title"', job.title)
-    cmd = eng.build_cmd(job.url, 480)
-    check("quality in command", "res:480," in " ".join(cmd))
+    job.res = 480
+    cmd = eng.build_cmd(job)
+    check("quality in command", "res:480," in " ".join(cmd), " ".join(cmd))
     check("format flag", cmd[cmd.index("-f") + 1] == avd.FORMAT, cmd[cmd.index("-f") + 1])
-    check("size suffix in output name", "%(id)s] 480p." in " ".join(cmd))
+    check("size suffix in output name", "%(id)s] 480p." in " ".join(cmd), " ".join(cmd))
+    check("h264 preferred below 1080p", "vcodec:h264" in cmd[cmd.index("-S") + 1], cmd[cmd.index("-S") + 1])
     eng._parse(job, "[download] Destination: /x/Title [abc].f137.mp4")
     check("fragment path not treated as final", job.final_path.endswith(".f137.mp4"))
     eng._parse(job, '[Merger] Merging formats into "/x/Title [abc].mp4"')
@@ -62,6 +64,10 @@ async def test_ui():
         for state in avd.ALL_STATES:                     # every card state must render
             eng.jobs[0].state = state
             app.dash.sync()
+        for fmt in ("mp3", "wav", "keep"):                 # audio labels too
+            eng.jobs[0].audio, eng.jobs[0].fmt = True, fmt
+            app.dash.sync()
+        eng.jobs[0].audio, eng.jobs[0].fmt = False, None
         await pilot.pause()
         check("no error screen", app.is_running and not app.screen.__class__.__name__.endswith("ErrorScreen"))
         check("every state painted", len(app.dash.cards) == 2)
@@ -94,7 +100,22 @@ async def test_ui():
         field._on_paste(event)
         check("multi-line paste flattened onto one line", "\n" not in field.value and field.value.count("http") == 4,
               field.value)
-        await pilot.press("escape")
+        field.value = ""
+        app.screen.query_one(avd.Segmented).choose(True)   # the audio toggle
+        check("add screen has an audio toggle", app.screen.audio is True, app.screen.audio)
+        real_clipboard, avd.read_clipboard = avd.read_clipboard, lambda: "https://youtu.be/fromclip\nhttps://x"
+        try:
+            await pilot.click("#paste")
+            await pilot.pause()
+            check("paste button fills the field", field.value.count("http") == 2 and "\n" not in field.value,
+                  field.value)
+        finally:
+            avd.read_clipboard = real_clipboard
+        await pilot.press("enter")
+        await pilot.pause()
+        check("audio job queued from the add screen",
+              any(j.audio and j.fmt == eng.audio_format for j in eng.jobs),
+              [(j.url, j.audio, j.fmt) for j in eng.jobs])
         await pilot.pause()
 
         await pilot.press("s")
@@ -106,12 +127,33 @@ async def test_ui():
             upd.latest = "9.9.9"
             app.screen.refresh_update()                  # every updater state must render
         await pilot.pause()
-        await pilot.press("right")                       # first row is quality
+        select = app.screen.query_one("#quality", avd.Select)
+        values = [value for _prompt, value in select._options]
+        check("quality dropdown offers 4K and Best", 2160 in values and avd.BEST in values, values)
+        select.value = 2160
         await pilot.pause()
-        check("quality changed and saved", app.settings.get("quality") == app.engine.res, app.settings)
-        await pilot.press("down", "right")
+        check("quality changed and saved", app.engine.res == 2160 and app.settings.get("quality") == 2160,
+              app.settings)
+        select.value = avd.BEST
+        await pilot.pause()
+        check("Best selectable and saved", app.engine.res == avd.BEST and app.settings.get("quality") == avd.BEST,
+              app.settings)
+        app.dash.sync()                                   # the top bar must render "Best"
+        select.value = 720
+        await pilot.pause()
+        await pilot.press("down", "right")                # next row down is parallel
         await pilot.pause()
         check("parallel changed and saved", app.settings.get("parallel") == app.engine.parallel, app.settings)
+        await pilot.press("down", "right")                # then audio format
+        await pilot.pause()
+        check("audio format changed and saved",
+              app.engine.audio_format in avd.AUDIO_FORMATS
+              and app.settings.get("audio_format") == app.engine.audio_format, app.settings)
+        await pilot.press("down", "right")                # then mp3 bitrate
+        await pilot.pause()
+        check("audio bitrate changed and saved",
+              app.engine.audio_bitrate in avd.AUDIO_BITRATES
+              and app.settings.get("audio_bitrate") == app.engine.audio_bitrate, app.settings)
         await pilot.press("escape")
         await pilot.pause()
         check("settings closed", not isinstance(app.screen, avd.SettingsScreen))

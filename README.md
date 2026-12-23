@@ -27,9 +27,15 @@ u    restore last session               q   quit
   permanent ones (private, removed, age-restricted, out of space, disk full…)
   are explained in plain words.
 - **Survives a restart** — unfinished downloads are remembered and restorable.
-- **Quality picker** — 360p → 4K, plus `Best`. If the link doesn't have the
-  resolution you picked, the closest/best available is used.
-- **Audio-only** (mp3/wav) — in the plan for v1.1.
+- **Quality picker** — 360p → 4K, plus `Best` (whatever the site has). Resolutions
+  your link doesn't offer fall back to the best one that exists. Higher fps always
+  wins; H.264 + AAC are preferred where they exist (up to 1080p) for compatibility.
+- **Audio-only** — a `Video / Audio` toggle when adding, with mp3, wav or "keep the
+  original" (`m4a`, no re-encode) and an mp3 bitrate choice.
+- **Paste button** — one tap fills the field from the clipboard (`termux-api`,
+  Wayland, X11, PowerShell and macOS all supported).
+- **Tidy folders** — `Any Video Downloader/Video/`, `…/Audio/` (and a folder per
+  playlist from v1.2), created for you.
 - **Keyboard *and* touch** — every row and button is tappable, so it works with a
   thumb on a phone keyboard-free as well as from a real keyboard.
 - **Keeps yt-dlp fresh** — installs it on first run (pip), checks daily, and only
@@ -69,7 +75,7 @@ py app.py
 
 | | |
 |---|---|
-| Downloads | `~/storage/shared/download/Any Video Downloader/` (Termux), `~/Downloads/Any Video Downloader/` (Linux/Windows, v1.1) |
+| Downloads | `~/storage/shared/download/Any Video Downloader/{Video,Audio}/` (Termux), `~/Downloads/Any Video Downloader/{Video,Audio}/` (Linux/Windows) |
 | Settings | `~/.config/anyvideodownloader/settings.json` (`%APPDATA%` on Windows, v1.3) |
 | Queue | `~/.config/anyvideodownloader/queue.json` |
 | Log | `~/.config/anyvideodownloader/avd.log` |
@@ -83,6 +89,7 @@ variables override the config and output folders.
 python app.py                 # dashboard
 python app.py LINK1 LINK2     # dashboard with links already queued
 python app.py -q 480 -n 3     # quality / simultaneous downloads for this run
+python app.py -q best         # highest the site has (360,480,720,1080,1440,2160,best)
 python app.py --update        # force yt-dlp update now
 python app.py --no-update     # skip the daily check
 ```
@@ -96,15 +103,18 @@ python app.py --no-update     # skip the daily check
   above that resolution the file needs a device that decodes AV1/VP9 (most phones and
   modern players do; old TVs and some editors don't). Up to 1080p you get H.264 + AAC
   for maximum compatibility (checked against a real 4K source).
+- **wav from a lossy source is a big file with no extra quality.** For music, `mp3`
+  or `keep original` (`m4a`) is almost always what you want; wav is for extracting
+  from something that was already lossless.
 - Live streams, subtitles, playlists-over-the-UI and browser cookies are not in yet.
 
 ## Roadmap
 
 | Version | Contents |
 |---|---|
-| v1.0 | what's here now |
-| v1.1 | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
-| v1.2 | playlist picker: list the videos in a playlist, choose what to download |
+| v1.0 | the first Textual release |
+| **v1.1** | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
+| v1.2 | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
 | v1.3 | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging |
 
 ## Development

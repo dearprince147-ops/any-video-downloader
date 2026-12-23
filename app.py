@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.0 - full-screen downloader for Termux / Linux.
+Any Video Downloader (AVD) v1.1 - full-screen downloader for Termux / Linux.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -14,25 +14,32 @@ In the app: paste a link anywhere or press a, s for settings, ? for all keys.
 import argparse, collections, importlib, importlib.util, itertools, json, locale, os, re
 import shutil, signal, subprocess, sys, threading, time
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.0"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.1"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 HOME = os.path.expanduser("~")
-OUT_DIR = os.environ.get("AVD_OUT_DIR") or os.path.join(HOME, "storage", "shared", "download")
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or bool(os.environ.get("TERMUX_VERSION"))
+UTF = "utf" in (getattr(sys.stdout, "encoding", None) or "").lower()
+
+APP_FOLDER = "Any Video Downloader"
+DOWNLOADS = (os.path.join(HOME, "storage", "shared", "download") if IS_TERMUX
+             else os.path.join(HOME, "Downloads"))
+OUT_DIR = os.environ.get("AVD_OUT_DIR") or os.path.join(DOWNLOADS, APP_FOLDER)
 CONF_DIR = os.environ.get("AVD_HOME") or os.path.join(HOME, ".config", "anyvideodownloader")
 SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
 QUEUE_PATH = os.path.join(CONF_DIR, "queue.json")
 LOG_PATH = os.path.join(CONF_DIR, "avd.log")
 
-QUALITIES, DEFAULT_QUALITY, LEGACY_QUALITY = (360, 480, 720), 720, 1080
+QUALITIES, DEFAULT_QUALITY, LEGACY_QUALITY = (360, 480, 720, 1080, 1440, 2160), 720, 1080
+BEST = "best"                                   # no resolution cap: whatever the site has
+AUDIO_FORMATS = ("mp3", "wav", "keep")         # mp3/wav convert, keep = no re-encode
+AUDIO_BITRATES = (128, 192, 320)
+DEFAULT_AUDIO, DEFAULT_BITRATE = "mp3", 192
 FORMAT = "bv*+ba/b"
 DEFAULT_PARALLEL, MAX_PARALLEL = 2, 8
 AUTO_RETRIES, RETRY_BACKOFF = 3, (5, 15, 30)
 STALL_TIMEOUT = int(os.environ.get("AVD_STALL_TIMEOUT", "90"))
 UPDATE_EVERY_HOURS, MIN_FREE_MB = 24, 300
-
-IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or bool(os.environ.get("TERMUX_VERSION"))
-UTF = "utf" in (getattr(sys.stdout, "encoding", None) or "").lower()
 RUNNING_STATES = ("starting", "downloading", "processing", "stopping")
 UNFINISHED_STATES = RUNNING_STATES + ("queued", "paused", "retrying")
 ALL_STATES = UNFINISHED_STATES + ("done", "failed", "cancelled")
@@ -152,6 +159,10 @@ def vtuple(v):
     return tuple(int(x) for x in re.findall(r"\d+", v or ""))
 
 
+def res_label(res):
+    return f"{res}p" if isinstance(res, int) else "Best"
+
+
 # ---------------------------------------------------------------- dependencies
 def run_quiet(cmd, env=None):
     """Run without touching the screen. Returns (ok, output)."""
@@ -257,6 +268,23 @@ def wake_lock(on):
 
 
 
+def read_clipboard():
+    """Whatever this platform offers to read the clipboard. None when nothing can."""
+    for cmd in (("termux-clipboard-get",), ("wl-paste", "-n"),
+                ("xclip", "-selection", "clipboard", "-o"), ("xsel", "--clipboard", "--output"),
+                ("powershell", "-NoProfile", "-Command", "Get-Clipboard"), ("pbpaste",)):
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=5,
+                               stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
 def latest_release(pkg):
     import gzip
     from urllib.request import Request, urlopen
@@ -335,8 +363,9 @@ def classify_failure(job, rc):
 class Job:
     _ids = itertools.count(1)
 
-    def __init__(self, url, title=None, res=DEFAULT_QUALITY):
+    def __init__(self, url, title=None, res=DEFAULT_QUALITY, audio=False, fmt=None):
         self.res = res
+        self.audio, self.fmt = audio, fmt
         self.duration = None
         self.id = next(Job._ids)
         self.url = url
@@ -380,6 +409,7 @@ class Job:
 class Engine:
     def __init__(self, out_dir, parallel, res):
         self.out_dir, self.parallel, self.res = out_dir, parallel, res
+        self.audio_format, self.audio_bitrate = DEFAULT_AUDIO, DEFAULT_BITRATE
         self.ytcmd, self.extra_flags = None, []
         self.ready, self.hold, self.blocker = False, False, None
         self.status, self.installing = "", False
@@ -396,7 +426,7 @@ class Engine:
         self.events.append((text, kind))
 
     # ---- queue management -------------------------------------------------
-    def add(self, urls, res=None):
+    def add(self, urls, res=None, audio=False, fmt=None):
         added, dups = [], 0
         with self.lock:
             live = {j.url for j in self.jobs if j.state in UNFINISHED_STATES}
@@ -404,7 +434,8 @@ class Engine:
                 if u in live:
                     dups += 1
                     continue
-                j = Job(u, res=res or self.res)
+                j = Job(u, res=res or self.res, audio=audio,
+                        fmt=(fmt or self.audio_format) if audio else None)
                 self.jobs.append(j)
                 added.append(j)
                 live.add(u)
@@ -424,7 +455,8 @@ class Engine:
 
     def save_queue(self):
         with self.lock:
-            items = [{"url": j.url, "title": j.title, "res": j.res} for j in self.jobs if j.state in UNFINISHED_STATES]
+            items = [{"url": j.url, "title": j.title, "res": j.res, "audio": j.audio, "fmt": j.fmt}
+                     for j in self.jobs if j.state in UNFINISHED_STATES]
             items += self.parked
             self.dirty = False
         save_json(QUEUE_PATH, items)
@@ -435,7 +467,8 @@ class Engine:
     def restore(self):
         items, self.parked, n = self.parked, [], 0
         for it in items:
-            added, _ = self.add([it["url"]], res=it.get("res", LEGACY_QUALITY))
+            added, _ = self.add([it["url"]], res=it.get("res", LEGACY_QUALITY),
+                                audio=bool(it.get("audio")), fmt=it.get("fmt"))
             if added:
                 added[0].title, n = it.get("title"), n + 1
         self.dirty = True
@@ -532,23 +565,43 @@ class Engine:
                     running += 1
 
     # ---- process handling ---------------------------------------------------------------
-    def build_cmd(self, url, res):
-        # the size is part of the name, so a second quality is not mistaken for "already downloaded"
-        suffix = "" if res == LEGACY_QUALITY else f" {res}p"
+    def job_dir(self, j):
+        return os.path.join(self.out_dir, "Audio" if j.audio else "Video")
+
+    def build_cmd(self, j):
+        # the quality/format is part of the name, so a second one is not mistaken for "already downloaded"
+        fmt = j.fmt or DEFAULT_AUDIO
+        if j.audio:
+            suffix = ""                 # the extension already says what it is
+        else:
+            suffix = " best" if j.res == BEST else "" if j.res == LEGACY_QUALITY else f" {j.res}p"
         tmpl = ("download:AVD|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s"
                 "|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
                 "|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.vcodec)s|%(info.acodec)s"
                 "|%(info.height)s|%(info.fps)s|%(info.duration)s|%(info.title)s")
-        return (list(self.ytcmd) + [
-            "-f", FORMAT, "-S", f"res:{res},fps:60,vcodec:h264,acodec:aac",
+        cmd = list(self.ytcmd)
+        if j.audio:
+            # best audio stream, m4a preferred so "keep" gives a file every player opens
+            cmd += ["-f", "ba[ext=m4a]/ba/b"]
+            if fmt != "keep":
+                cmd += ["-x", "--audio-format", fmt]
+                if fmt == "mp3":
+                    cmd += ["--audio-quality", f"{self.audio_bitrate}K"]
+        else:
+            # highest resolution up to the chosen one (uncapped for Best), then higher fps always,
+            # then h264 + aac for compatibility - but only up to 1080p, where those actually exist
+            sort = ["res" if j.res == BEST else f"res:{j.res}", "fps",
+                    *([] if j.res == BEST or j.res > 1080 else ["vcodec:h264"]), "acodec:aac"]
+            cmd += ["-f", FORMAT, "-S", ",".join(sort)]
+        return (cmd + [
             "--merge-output-format", "mp4",
             "--no-playlist", "--newline", "--windows-filenames",
             "--retries", "10", "--fragment-retries", "10", "--socket-timeout", "30",
             "-N", "4",
-            "-o", os.path.join(self.out_dir, f"%(title).150B [%(id)s]{suffix}.%(ext)s"),
+            "-o", os.path.join(self.job_dir(j), f"%(title).150B [%(id)s]{suffix}.%(ext)s"),
             "--progress-template", tmpl,
             "--progress-template", "postprocess:AVD|PP|%(progress.status)s|%(progress.postprocessor)s",
-        ] + self.extra_flags + ["--", url])
+        ] + self.extra_flags + ["--", j.url])
 
     def _start(self, j):
         j.reset_progress()
@@ -557,7 +610,8 @@ class Engine:
         j.tail.clear()
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         try:
-            proc = subprocess.Popen(self.build_cmd(j.url, j.res), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            os.makedirs(self.job_dir(j), exist_ok=True)
+            proc = subprocess.Popen(self.build_cmd(j), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                                     bufsize=1, start_new_session=True, env=env)
         except OSError as e:
@@ -668,6 +722,9 @@ class Engine:
         if m:
             j.final_path = m.group(1)
             j.state, j.phase = "processing", "Merging video + audio"
+        m = re.match(r"\[ExtractAudio\] Destination: (.+)", line)
+        if m:                       # audio-only: the converted file is the one that stays
+            j.final_path = m.group(1)
         m = re.match(r"\[download\] (.+) has already been downloaded", line)
         if m:
             j.already = True
@@ -870,10 +927,19 @@ def ensure_textual():
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
+def parse_quality(text):
+    text = str(text).strip().lower()
+    if text in ("best", "max"):
+        return BEST
+    if text.isdigit() and int(text) in QUALITIES:
+        return int(text)
+    raise argparse.ArgumentTypeError(f"quality must be one of {', '.join(map(str, QUALITIES))}, or best")
+
+
 def parse_args():
     ap = argparse.ArgumentParser(prog="app.py", description=f"{APP_NAME} v{VERSION}")
     ap.add_argument("links", nargs="*")
-    ap.add_argument("-q", "--quality", type=int, choices=QUALITIES)
+    ap.add_argument("-q", "--quality", type=parse_quality, metavar="{360,480,720,1080,1440,2160,best}")
     ap.add_argument("-n", "--parallel", type=int)
     ap.add_argument("-o", "--out", default=OUT_DIR)
     ap.add_argument("--update", action="store_true")
@@ -901,7 +967,7 @@ from textual.binding import Binding                                         # no
 from textual.containers import Horizontal, Vertical, VerticalScroll        # noqa: E402
 from textual.screen import ModalScreen, Screen                              # noqa: E402
 from textual.theme import Theme                                             # noqa: E402
-from textual.widgets import Button, Input, Static                           # noqa: E402
+from textual.widgets import Button, Input, Select, Static                           # noqa: E402
 
 
 def lr(left, right, width):
@@ -941,7 +1007,10 @@ def card_text(j, e, width, now):
         frac, est = min(1.0, j.downloaded / j.total), j.total_est
     elif j.frag_n and j.frag_i is not None:
         frac, est = min(1.0, j.frag_i / j.frag_n), True
-    quality = j.quality or f"{j.res}p"
+    if j.audio:
+        quality = "audio" if (j.fmt or DEFAULT_AUDIO) == "keep" else f"audio {j.fmt or DEFAULT_AUDIO}"
+    else:
+        quality = j.quality or res_label(j.res)
     meta = ([fmt_eta(j.duration)] if j.duration else []) + [quality if width > 50 else quality.split()[0]]
     top = lr(Text(clean(j.title or short_url(j.url)), style=MUTED if s == "cancelled" else f"bold {TEXT}"),
              Text("  ".join(meta), style=MUTED), width)
@@ -1065,14 +1134,35 @@ class LinkInput(Input):
 class AddScreen(ModalScreen):
     BINDINGS = [("escape", "dismiss")]
 
+    def __init__(self):
+        super().__init__()
+        self.audio = False
+
     def compose(self):
         with Vertical(classes="panel"):
             yield Static("Add links", classes="title")
             yield LinkInput(placeholder="Paste one or more links")
-            yield Static(f"{self.app.engine.res}p. Enter adds, Esc closes", classes="muted")
+            with Horizontal(classes="opts"):
+                yield Segmented([(False, "Video"), (True, "Audio")], False, self._pick)
+                yield Button("Paste", id="paste")
+            yield Static(f"{res_label(self.app.engine.res)}. Enter adds, Esc closes", classes="muted")
+
+    def _pick(self, value):
+        self.audio = value
+
+    def on_button_pressed(self, event):
+        if event.button.id != "paste":
+            return
+        text = read_clipboard()
+        if not text:
+            self.notify("No clipboard here. On Termux: pkg install termux-api", severity="warning", timeout=5)
+            return
+        field = self.query_one(LinkInput)
+        field.value = " ".join([field.value.strip(), " ".join(text.split())]).strip()
+        field.focus()
 
     def on_input_submitted(self, event):
-        self.dismiss(event.value)
+        self.dismiss((event.value, self.audio))
 
 
 class ConfirmScreen(ModalScreen):
@@ -1162,22 +1252,31 @@ class Segmented(Static, can_focus=True):
 
 
 class SettingsScreen(ModalScreen):
-    BINDINGS = [Binding("escape,s,q", "dismiss"), Binding("up,k", "app.focus_previous"),
-                Binding("down,j", "app.focus_next")]
+    BINDINGS = [Binding("escape,s,q", "dismiss"), Binding("up,k", "app.focus_previous", priority=True),
+                Binding("down,j", "app.focus_next", priority=True)]
 
     def compose(self):
         e, app = self.app.engine, self.app
         with VerticalScroll(classes="panel", can_focus=False):
             yield Static("Settings", classes="title")
             yield Static("Quality for new downloads", classes="label")
-            yield Segmented([(q, f"{q}p") for q in QUALITIES], e.res, app.set_quality)
+            yield Select([(f"{q}p", q) for q in QUALITIES] + [("Best", BEST)],
+                         value=e.res, allow_blank=False, id="quality")
             yield Static("Downloads at once", classes="label")
             yield Segmented([(n, str(n)) for n in range(1, MAX_PARALLEL + 1)], e.parallel, app.set_parallel)
+            yield Static("Audio-only downloads", classes="label")
+            yield Segmented([(f, "original" if f == "keep" else f) for f in AUDIO_FORMATS],
+                            e.audio_format, app.set_audio_format)
+            yield Segmented([(b, f"{b}k") for b in AUDIO_BITRATES], e.audio_bitrate, app.set_audio_bitrate)
             yield Static("Update yt-dlp automatically", classes="label")
             yield Segmented([(True, "Daily"), (False, "Off")], bool(app.settings.get("auto_update", True)), app.set_auto)
             yield Static("", id="version", classes="label")
             yield Button("Check for updates", id="update")
-            yield Static(Text(f"Saves to {e.out_dir}"), classes="muted")
+            yield Static(Text(f"Saves to {e.out_dir.replace(HOME, '~', 1)}"), classes="muted")
+
+    def on_select_changed(self, event):
+        if event.select.id == "quality":
+            self.app.set_quality(event.value)
 
     def on_mount(self):
         self.refresh_update()
@@ -1268,7 +1367,7 @@ class Dashboard(Screen):
             right.append("updating yt-dlp   ", style=AMBER)
         elif speed:
             right.append(f"↓ {fmt_speed(speed)}   ", style=f"bold {BLUE}")
-        right.append(f"{e.res}p  ×{e.parallel}", style=MUTED)
+        right.append(f"{res_label(e.res)}  ×{e.parallel}", style=MUTED)
         self._set("#top", lr(left, right, width - 4))
 
         c = e.counts()
@@ -1323,7 +1422,10 @@ class Dashboard(Screen):
         event.stop()
 
     def action_add(self):
-        self.app.push_screen(AddScreen(), lambda text: text and self.app.add_links(text))
+        def added(picked):
+            if picked and picked[0]:
+                self.app.add_links(picked[0], picked[1])
+        self.app.push_screen(AddScreen(), added)
 
     def action_settings(self):
         self.app.push_screen(SettingsScreen())
@@ -1418,6 +1520,11 @@ Button:focus { background: $primary; color: $background; text-style: bold; }
 Input { border: tall #3b3f4a; background: $panel; }
 .buttons { height: auto; align-horizontal: right; }
 .buttons Button { margin-left: 2; }
+Segmented { width: auto; height: 1; }
+.opts { height: auto; }
+.opts Segmented { width: auto; }
+.opts Button { margin: 0 0 0 1; min-width: 8; }
+#quality { width: 100%; }
 """
 
 
@@ -1471,11 +1578,12 @@ class AVD(App):
             self.locked = want
             threading.Thread(target=wake_lock, args=(want,), daemon=True).start()
 
-    def add_links(self, text):
+    def add_links(self, text, audio=False):
         good, bad = parse_links(text)
-        added, dups = self.engine.add(good)
+        added, dups = self.engine.add(good, audio=audio)
         if added:
-            self.notify(f"Added {len(added)} at {self.engine.res}p", timeout=3)
+            what = f"as {self.engine.audio_format}" if audio else f"at {res_label(self.engine.res)}"
+            self.notify(f"Added {len(added)} {what}", timeout=3)
             self.dash.sync()
             self.dash.select(added[0])
         if dups:
@@ -1490,6 +1598,14 @@ class AVD(App):
     def set_quality(self, value):
         self.engine.res = value
         self._store("quality", value)
+
+    def set_audio_format(self, value):
+        self.engine.audio_format = value
+        self._store("audio_format", value)
+
+    def set_audio_bitrate(self, value):
+        self.engine.audio_bitrate = value
+        self._store("audio_bitrate", value)
 
     def set_parallel(self, value):
         self.engine.parallel = value
@@ -1518,8 +1634,14 @@ def main(args):
     settings = settings if isinstance(settings, dict) else {}
     out_dir, warning = ensure_storage(args.out)
     res = args.quality or settings.get("quality")
+    if res not in QUALITIES and res != BEST:
+        res = DEFAULT_QUALITY
     parallel = args.parallel or settings.get("parallel") or DEFAULT_PARALLEL
-    engine = Engine(out_dir, max(1, min(MAX_PARALLEL, int(parallel))), res if res in QUALITIES else DEFAULT_QUALITY)
+    engine = Engine(out_dir, max(1, min(MAX_PARALLEL, int(parallel))), res)
+    if settings.get("audio_format") in AUDIO_FORMATS:
+        engine.audio_format = settings["audio_format"]
+    if settings.get("audio_bitrate") in AUDIO_BITRATES:
+        engine.audio_bitrate = settings["audio_bitrate"]
     saved = load_json(QUEUE_PATH, [])
     engine.parked = [it for it in saved if isinstance(it, dict) and it.get("url")] if isinstance(saved, list) else []
     engine.add(parse_links(" ".join(args.links))[0])
