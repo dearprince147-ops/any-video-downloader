@@ -52,6 +52,9 @@ In the playlist picker: `space` picks a row, `a` all, `n` none, `Esc` closes.
 - **Keeps yt-dlp fresh** — installs it on first run (pip), checks daily, and only
   updates while nothing is downloading. Uses every JavaScript runtime it finds and
   allows yt-dlp's remote EJS component when yt-dlp supports it.
+- **Optional extras in settings** — *Max compatibility* (re-encodes a finished video
+  to H.264/AAC if it isn't already — handy for 4K/1440p AV1/VP9 files), *embed
+  title/metadata/chapters*, and *embed cover art* (thumbnail). All off by default.
 - **Themes for a real terminal** — truecolor, works in a small screen (tested at
   32×18), read-only safe folders, wake-lock while downloading on Android.
 
@@ -83,12 +86,12 @@ python3 app.py
 Just double-click **`AVD.bat`**. It looks for Python (the `py` launcher, `python` on
 `PATH`, or a standard install folder) and, if none is found, installs it for you on
 first run: `winget` first (per-user, so no admin prompt; then normal), Chocolatey if
-there is no winget, and if neither exists it opens
-https://www.python.org/downloads/windows/. The first run needs internet.
+there is no winget, and if neither exists it downloads and runs the official installer
+from python.org. The first run needs internet.
 
-ffmpeg is also needed: `winget install ffmpeg` (or download it from
-https://ffmpeg.org/download.html and add it to your `PATH`). If it is missing, the app
-tells you exactly what to run.
+ffmpeg is installed automatically too if it is missing (`winget install Gyan.FFmpeg`,
+or a static ffmpeg build downloaded into the app's own `bin` folder when winget is
+unavailable). If something still can't be found, the app tells you exactly what to run.
 
 Prefer a terminal? From PowerShell or cmd:
 
@@ -161,6 +164,7 @@ python app.py --no-update     # skip the daily check
 | **v1.2** | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
 | **v1.3** | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging (`pyproject.toml`, `avd` command, `AVD.bat`) |
 | **v1.4** | YouTube player-client rotation + 403/429 retries, EJS/JS runtimes, patient network settings, staggered starts, portrait/Shorts labels, unavailable playlist entries skipped, CLI links go through the picker, richer error hints |
+| **v1.5** | optional max-compatibility re-encode, embed metadata/chapters, embed cover art; Windows ffmpeg auto-install and official Python installer fallback |
 
 ## Development
 

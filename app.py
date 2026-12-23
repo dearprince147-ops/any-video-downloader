@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.4 - full-screen downloader for Termux, Linux, macOS and Windows.
+Any Video Downloader (AVD) v1.5 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -16,7 +16,7 @@ import argparse, collections, importlib, importlib.util, itertools, json, locale
 import shutil, signal, subprocess, sys, threading, time
 from urllib.parse import urlparse
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.4"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.5"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -63,6 +63,28 @@ CONF_DIR = os.environ.get("AVD_HOME") or _CONF_DIR
 SETTINGS_PATH = os.path.join(CONF_DIR, "settings.json")
 QUEUE_PATH = os.path.join(CONF_DIR, "queue.json")
 LOG_PATH = os.path.join(CONF_DIR, "avd.log")
+
+
+def local_bin_dir():
+    return os.path.join(CONF_DIR, "bin")
+
+
+def add_local_bin_to_path():
+    """Put ffmpeg we installed ourselves on this process's PATH."""
+    bin_dir = local_bin_dir()
+    if os.path.isdir(bin_dir) and bin_dir not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = bin_dir + os.pathsep + os.environ.get("PATH", "")
+
+
+def add_winget_links_to_path():
+    """winget's shims live in a folder that a running process does not have on PATH yet."""
+    links = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.join(HOME, "AppData", "Local"),
+                         "Microsoft", "WinGet", "Links")
+    if os.path.isdir(links) and links not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = links + os.pathsep + os.environ.get("PATH", "")
+
+
+add_local_bin_to_path()
 QUALITIES, DEFAULT_QUALITY, LEGACY_QUALITY = (360, 480, 720, 1080, 1440, 2160), 720, 1080
 BEST = "best"                                   # no resolution cap: whatever the site has
 AUDIO_FORMATS = ("mp3", "wav", "keep")         # mp3/wav convert, keep = no re-encode
@@ -250,6 +272,77 @@ def install_ytdlp():
     return pkg_install("yt-dlp")
 
 
+FFMPEG_WINDOWS_URLS = (
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+)
+
+
+def winget_install(package_id, timeout=900):
+    if not shutil.which("winget"):
+        return False
+    ok, out = run_quiet(["winget", "install", "--id", package_id, "--exact", "--source", "winget",
+                          "--accept-package-agreements", "--accept-source-agreements", "--silent"],
+                         timeout=timeout)
+    if not ok:
+        log(f"winget failed for {package_id}: " + out[-600:])
+    return ok
+
+
+def extract_ffmpeg_zip(zip_path, bin_dir):
+    """Pull ffmpeg.exe and ffprobe.exe out of a static build archive."""
+    import zipfile
+    found = False
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            for name in ("ffmpeg.exe", "ffprobe.exe"):
+                hit = next((m for m in z.namelist() if m.lower() == name or m.lower().endswith("/" + name)),
+                           None)
+                if hit:
+                    with z.open(hit) as src, open(os.path.join(bin_dir, name), "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if name == "ffmpeg.exe":
+                        found = True
+    except (OSError, zipfile.BadZipFile) as e:
+        log(f"ffmpeg extract failed: {e!r}")
+        return False
+    return found
+
+
+def install_ffmpeg_windows():
+    """Download a static ffmpeg build into the app's bin folder (Windows)."""
+    from urllib.request import Request, urlopen
+    bin_dir = local_bin_dir()
+    os.makedirs(bin_dir, exist_ok=True)
+    zip_path = os.path.join(bin_dir, "ffmpeg.zip")
+    for url in FFMPEG_WINDOWS_URLS:
+        try:
+            req = Request(url, headers={"User-Agent": f"AVD/{VERSION}"})
+            with urlopen(req, timeout=120) as r, open(zip_path, "wb") as f:
+                shutil.copyfileobj(r, f)
+        except (OSError, ValueError) as e:
+            log(f"ffmpeg download failed ({url}): {e!r}")
+            continue
+        ok = extract_ffmpeg_zip(zip_path, bin_dir)
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+        if ok:
+            add_local_bin_to_path()
+            return shutil.which("ffmpeg") is not None
+    return False
+
+
+def ensure_ffmpeg_windows():
+    """winget first, then a static build in the app's own bin folder."""
+    if winget_install("Gyan.FFmpeg"):
+        add_winget_links_to_path()
+        if shutil.which("ffmpeg"):
+            return True
+    return install_ffmpeg_windows()
+
+
 def installed_version(name="yt-dlp"):
     try:
         from importlib import metadata
@@ -316,6 +409,20 @@ def wake_lock(on):
     except (OSError, subprocess.SubprocessError):
         return False
 
+
+
+def probe_codecs(path):
+    """(video codec, audio codec) of a finished file; '' when absent or unknown."""
+    def one(selector):
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", selector,
+                                 "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
+                                capture_output=True, text=True, timeout=60)
+            lines = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+            return lines[0] if lines else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    return one("v:0"), one("a:0")
 
 
 def open_path(path):
@@ -572,6 +679,9 @@ class Engine:
     def __init__(self, out_dir, parallel, res):
         self.out_dir, self.parallel, self.res = out_dir, parallel, res
         self.audio_format, self.audio_bitrate = DEFAULT_AUDIO, DEFAULT_BITRATE
+        self.compat = False         # re-encode finished videos to H.264/AAC when needed
+        self.embed_meta = False    # embed title/metadata/chapters into the file
+        self.embed_thumb = False   # embed the thumbnail as cover art
         self.ytcmd, self.extra_flags = None, []
         self.ready, self.hold, self.blocker = False, False, None
         self.status, self.installing = "", False
@@ -765,6 +875,11 @@ class Engine:
                     *([] if j.res == BEST or j.res > 1080 else ["vcodec:h264"]), "acodec:aac"]
             cmd += ["-f", FORMAT, "-S", ",".join(sort)]
         frags = max(2, min(4, 16 // max(1, self.parallel)))
+        extras = []
+        if self.embed_meta:
+            extras += ["--embed-metadata", "--embed-chapters"]
+        if self.embed_thumb:
+            extras += ["--convert-thumbnails", "jpg", "--embed-thumbnail"]
         return (cmd + youtube_client_arg(j.url, j.attempt) + [
             "--merge-output-format", "mp4",
             "--no-playlist", "--newline", "--windows-filenames",
@@ -774,7 +889,7 @@ class Engine:
             "-o", os.path.join(self.job_dir(j), f"%(title).150B [%(id)s]{suffix}.%(ext)s"),
             "--progress-template", tmpl,
             "--progress-template", "postprocess:AVD|PP|%(progress.status)s|%(progress.postprocessor)s",
-        ] + self.extra_flags + ["--", j.url])
+        ] + extras + self.extra_flags + ["--", j.url])
 
     def _start(self, j):
         j.reset_progress()
@@ -934,13 +1049,14 @@ class Engine:
             j.speed = j.eta = None
             j.samples.clear()
             if rc == 0:
-                j.state = "done"
                 j.error = None
-                if j.final_path and os.path.isfile(j.final_path):
-                    j.final_size = os.path.getsize(j.final_path)
-                    j.title = j.title or os.path.basename(j.final_path)
-                log(f"#{j.id} done: {j.final_path}")
-                self.event(f"Saved {(j.title or 'video')[:40]}", "good")
+                if (self.compat and not j.audio and j.final_path and j.final_path.lower().endswith(".mp4")
+                        and os.path.isfile(j.final_path)):
+                    j.state, j.phase = "processing", "Checking compatibility"
+                    self.dirty = True
+                    threading.Thread(target=self._compat_then_done, args=(j,), daemon=True).start()
+                    return
+                self._mark_done(j)
             elif intent in ("pause", "quit"):
                 j.state = "paused"
                 log(f"#{j.id} paused/stopped")
@@ -971,6 +1087,52 @@ class Engine:
         wait = waits[min(j.attempt - 1, len(waits) - 1)]
         j.state, j.retry_at, j.error = "retrying", time.time() + wait, why
         log(f"#{j.id} retry {j.attempt}/{AUTO_RETRIES} in {wait}s ({why})")
+
+    def _mark_done(self, j):
+        j.state = "done"
+        if j.final_path and os.path.isfile(j.final_path):
+            j.final_size = os.path.getsize(j.final_path)
+            j.title = j.title or os.path.basename(j.final_path)
+        log(f"#{j.id} done: {j.final_path}")
+        self.event(f"Saved {(j.title or 'video')[:40]}", "good")
+
+    def _compat_then_done(self, j):
+        try:
+            self._make_compatible(j)
+        except Exception as e:                 # never lose a finished download to this
+            log(f"#{j.id} compatibility re-encode error: {e!r}")
+        with self.lock:
+            self._mark_done(j)
+            self.dirty = True
+
+    def _make_compatible(self, j):
+        """Re-encode a finished mp4 to H.264/AAC if it isn't (setting)."""
+        path = j.final_path
+        video, audio = probe_codecs(path)
+        video_ok = video in ("", "h264")
+        audio_ok = audio in ("", "aac")
+        if video_ok and audio_ok:
+            return False
+        j.phase = "Re-encoding to H.264/AAC"
+        tmp = path + ".compat.mp4"
+        cmd = ["ffmpeg", "-y", "-i", path,
+               "-c:v", "copy" if video_ok else "libx264",
+               *([] if video_ok else ["-preset", "fast", "-crf", "20"]),
+               "-c:a", "copy" if audio_ok else "aac",
+               *([] if audio_ok else ["-b:a", "192k"]),
+               "-movflags", "+faststart", tmp]
+        ok, out = run_quiet(cmd, timeout=7200)
+        if not ok or not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            log(f"#{j.id} compat re-encode failed: " + out[-400:])
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            return False
+        os.replace(tmp, path)
+        log(f"#{j.id} re-encoded for compatibility (video={video or '?'} audio={audio or '?'})")
+        return True
 
     def shutdown(self, timeout=12):
         with self.lock:
@@ -1056,6 +1218,9 @@ def prepare(engine, updater, settings, mode):
             if IS_TERMUX:
                 step("Installing ffmpeg (first run)…")
                 pkg_install("ffmpeg")
+            elif IS_WINDOWS:
+                step("Installing ffmpeg (first run)…")
+                ensure_ffmpeg_windows()
             if not shutil.which("ffmpeg"):
                 engine.blocker = f"ffmpeg is missing. Run: {ffmpeg_hint()}"
                 return
@@ -1595,6 +1760,12 @@ class SettingsScreen(ModalScreen):
             yield Segmented([(b, f"{b}k") for b in AUDIO_BITRATES], e.audio_bitrate, app.set_audio_bitrate)
             yield Static("Update yt-dlp automatically", classes="label")
             yield Segmented([(True, "Daily"), (False, "Off")], bool(app.settings.get("auto_update", True)), app.set_auto)
+            yield Static("Max compatibility (re-encode to H.264/AAC when needed)", classes="label")
+            yield Segmented([(False, "Off"), (True, "On")], e.compat, app.set_compat)
+            yield Static("Embed title, metadata and chapters", classes="label")
+            yield Segmented([(False, "Off"), (True, "On")], e.embed_meta, app.set_embed_meta)
+            yield Static("Embed cover art (thumbnail)", classes="label")
+            yield Segmented([(False, "Off"), (True, "On")], e.embed_thumb, app.set_embed_thumb)
             yield Static("", id="version", classes="label")
             yield Button("Check for updates", id="update")
             yield Static(Text(f"Saves to {e.out_dir.replace(HOME, '~', 1)}"), classes="muted")
@@ -1992,6 +2163,18 @@ class AVD(App):
     def set_auto(self, value):
         self._store("auto_update", value)
 
+    def set_compat(self, value):
+        self.engine.compat = value
+        self._store("compat", value)
+
+    def set_embed_meta(self, value):
+        self.engine.embed_meta = value
+        self._store("embed_meta", value)
+
+    def set_embed_thumb(self, value):
+        self.engine.embed_thumb = value
+        self._store("embed_thumb", value)
+
     def action_request_quit(self):
         if isinstance(self.screen, ConfirmScreen) and self.screen.quitting:
             return self.exit()
@@ -2020,6 +2203,9 @@ def main(args):
         engine.audio_format = settings["audio_format"]
     if settings.get("audio_bitrate") in AUDIO_BITRATES:
         engine.audio_bitrate = settings["audio_bitrate"]
+    engine.compat = bool(settings.get("compat", False))
+    engine.embed_meta = bool(settings.get("embed_meta", False))
+    engine.embed_thumb = bool(settings.get("embed_thumb", False))
     saved = load_json(QUEUE_PATH, [])
     engine.parked = [it for it in saved if isinstance(it, dict) and it.get("url")] if isinstance(saved, list) else []
     updater = Updater(engine, settings)

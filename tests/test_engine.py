@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end engine test with a fake yt-dlp: start -> parse -> finish -> retry."""
-import os, sys, tempfile, textwrap, time
+import os, shutil, subprocess, sys, tempfile, textwrap, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from testlib import avd, check, report
@@ -241,6 +241,43 @@ def test_restore():
     eng2.parked = old
     eng2.restore()
     check("old queue entries still restore", eng2.jobs[0].res == avd.LEGACY_QUALITY, eng2.jobs[0].res)
+
+
+def test_main_settings():
+    print("settings loaded from disk at startup")
+    conf = avd.CONF_DIR
+    os.makedirs(conf, exist_ok=True)
+    path = os.path.join(conf, "settings.json")
+    avd.save_json(path, {"quality": 480, "parallel": 3, "audio_format": "wav", "audio_bitrate": 320,
+                          "compat": True, "embed_meta": True, "embed_thumb": True})
+    seen = {}
+    real_run = avd.AVD.run
+
+    def fake_run(self):
+        e = self.engine
+        seen.update(res=e.res, parallel=e.parallel, audio_format=e.audio_format,
+                    audio_bitrate=e.audio_bitrate, compat=e.compat, embed_meta=e.embed_meta,
+                    embed_thumb=e.embed_thumb, pending=self.pending)
+
+    avd.AVD.run = fake_run
+    old_argv = sys.argv
+    try:
+        sys.argv = ["app.py", "https://vimeo.com/1"]
+        avd.main(avd.parse_args())
+    finally:
+        sys.argv, avd.AVD.run = old_argv, real_run
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    check("quality", seen.get("res") == 480, seen)
+    check("parallel", seen.get("parallel") == 3, seen)
+    check("audio format", seen.get("audio_format") == "wav", seen)
+    check("audio bitrate", seen.get("audio_bitrate") == 320, seen)
+    check("max compatibility", seen.get("compat") is True, seen)
+    check("embed metadata", seen.get("embed_meta") is True, seen)
+    check("embed thumbnail", seen.get("embed_thumb") is True, seen)
+    check("links passed as pending", seen.get("pending") == "https://vimeo.com/1", seen)
 
 
 def test_limits():
@@ -501,6 +538,120 @@ def test_error_hints():
           avd.classify_failure(job, 1)[0])
 
 
+def test_embed_flags():
+    print("metadata / cover art embedding flags")
+    eng = engine_with(tempfile.mkdtemp(), ["yt-dlp"])
+    (j,), _ = eng.add(["https://vimeo.com/1"])
+    cmd = eng.build_cmd(j)
+    check("nothing embedded by default", "--embed-metadata" not in cmd and "--embed-thumbnail" not in cmd)
+    eng.embed_meta = True
+    cmd = eng.build_cmd(j)
+    check("--embed-metadata", "--embed-metadata" in cmd)
+    check("--embed-chapters", "--embed-chapters" in cmd)
+    eng.embed_thumb = True
+    cmd = eng.build_cmd(j)
+    check("--embed-thumbnail", "--embed-thumbnail" in cmd)
+    check("thumbnail converted to jpg first",
+          cmd[cmd.index("--convert-thumbnails") + 1] == "jpg", cmd)
+    (a,), _ = eng.add(["https://vimeo.com/2"], audio=True)
+    acmd = eng.build_cmd(a)
+    check("audio jobs get the embed flags too", "--embed-thumbnail" in acmd and "--embed-metadata" in acmd)
+    eng.embed_meta = eng.embed_thumb = False
+    cmd = eng.build_cmd(j)
+    check("off means off again", "--embed-thumbnail" not in cmd and "--convert-thumbnails" not in cmd)
+
+
+def make_video(path, vcodec="libx264"):
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                         "color=c=black:s=64x64:d=0.4", "-f", "lavfi", "-i",
+                         "sine=frequency=440:duration=0.4", "-c:v", vcodec, "-c:a", "aac",
+                         "-shortest", path], capture_output=True, text=True)
+    return r.returncode == 0 and os.path.isfile(path) and os.path.getsize(path) > 0, r.stderr
+
+
+def test_compat_reencode():
+    print("max compatibility re-encode (real ffmpeg)")
+    if not shutil.which("ffmpeg"):
+        print("  (skip: ffmpeg not installed)")
+        return
+    tmp = tempfile.mkdtemp()
+    eng = engine_with(tmp, ["yt-dlp"])
+    eng.compat = True
+
+    good = os.path.join(tmp, "good.mp4")
+    ok, err = make_video(good, "libx264")
+    check("ffmpeg made an h264/aac test file", ok, err)
+    check("probe reads h264 + aac", avd.probe_codecs(good) == ("h264", "aac"), avd.probe_codecs(good))
+    j = avd.Job("https://vimeo.com/1")
+    j.final_path = good
+    size = os.path.getsize(good)
+    check("h264/aac file is left alone", eng._make_compatible(j) is False)
+    check("and untouched", os.path.getsize(good) == size)
+
+    bad = os.path.join(tmp, "vp9.mp4")
+    ok, err = make_video(bad, "libvpx-vp9")
+    check("ffmpeg made a vp9/aac test file", ok, err)
+    check("probe reads vp9 + aac", avd.probe_codecs(bad) == ("vp9", "aac"), avd.probe_codecs(bad))
+    j2 = avd.Job("https://vimeo.com/2")
+    j2.final_path = bad
+    check("vp9 gets re-encoded", eng._make_compatible(j2) is True)
+    check("and now it is h264/aac", avd.probe_codecs(bad) == ("h264", "aac"), avd.probe_codecs(bad))
+    check("no temp file left behind", not os.path.exists(bad + ".compat.mp4"))
+    check("the phase says what it did", j2.phase == "Re-encoding to H.264/AAC", j2.phase)
+
+    mixed = os.path.join(tmp, "opus.mp4")
+    r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                         "color=c=black:s=64x64:d=0.4", "-f", "lavfi", "-i",
+                         "sine=frequency=440:duration=0.4", "-c:v", "libx264", "-c:a", "libopus",
+                         "-shortest", mixed], capture_output=True, text=True)
+    if r.returncode == 0 and os.path.isfile(mixed):
+        j3 = avd.Job("https://vimeo.com/3")
+        j3.final_path = mixed
+        check("opus audio in an mp4 is converted too", eng._make_compatible(j3) is True)
+        check("and ends h264/aac", avd.probe_codecs(mixed) == ("h264", "aac"), avd.probe_codecs(mixed))
+    else:
+        print("  (skip: ffmpeg has no libopus encoder)")
+
+    gone = os.path.join(tmp, "missing.mp4")
+    j4 = avd.Job("https://vimeo.com/4")
+    j4.final_path = gone
+    check("a missing file is not a crash", eng._make_compatible(j4) is False)
+
+
+def test_compat_finish():
+    print("compat runs before the job says done")
+    tmp = tempfile.mkdtemp()
+    eng = engine_with(tmp, ["yt-dlp"])
+    eng.compat = True
+    calls = []
+    eng._make_compatible = lambda j: (calls.append(j.final_path), False)[1]
+    f = os.path.join(tmp, "v.mp4")
+    open(f, "wb").write(b"x" * 10)
+    j = avd.Job("https://vimeo.com/1")
+    j.final_path, j.state = f, "downloading"
+    eng._finish(j, 0)
+    check("shows processing while checking", j.state == "processing", j.state)
+    t0 = time.time()
+    while j.state != "done" and time.time() - t0 < 5:
+        time.sleep(0.05)
+    check("then done", j.state == "done", j.state)
+    check("compat was called once", calls == [f], calls)
+    check("size computed after compat", j.final_size == 10, j.final_size)
+    check("saved event fired once", sum(1 for t, _ in eng.events if t.startswith("Saved")) == 1, list(eng.events))
+
+    eng.compat = False
+    j2 = avd.Job("https://vimeo.com/2")
+    j2.final_path, j2.state = f, "downloading"
+    eng._finish(j2, 0)
+    check("without the setting, done right away", j2.state == "done", j2.state)
+
+    eng.compat = True
+    j3 = avd.Job("https://vimeo.com/3")
+    j3.final_path, j3.state, j3.audio = f, "downloading", True
+    eng._finish(j3, 0)
+    check("audio jobs skip the compat check", j3.state == "done" and calls == [f], (j3.state, calls))
+
+
 def test_stagger():
     print("starts are staggered")
     work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
@@ -569,6 +720,9 @@ def main():
     test_client_rotation_on_extraction_error()
     test_rate_limit_backoff()
     test_error_hints()
+    test_embed_flags()
+    test_compat_reencode()
+    test_compat_finish()
     test_stagger()
     test_js_flags()
     test_success()
@@ -576,6 +730,7 @@ def main():
     test_failure_and_retry()
     test_pause_cancel()
     test_restore()
+    test_main_settings()
     test_limits()
     return report("engine")
 

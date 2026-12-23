@@ -174,6 +174,17 @@ async def test_ui():
         check("audio bitrate changed and saved",
               app.engine.audio_bitrate in avd.AUDIO_BITRATES
               and app.settings.get("audio_bitrate") == app.engine.audio_bitrate, app.settings)
+        segs = list(app.screen.query(avd.Segmented))
+        check("settings shows every option row", len(segs) == 7, len(segs))
+        for idx, attr in ((4, "compat"), (5, "embed_meta"), (6, "embed_thumb")):
+            segs[idx].choose(True)
+            await pilot.pause()
+            check(f"{attr} can be turned on and saved",
+                  getattr(app.engine, attr) is True and app.settings.get(attr) is True, app.settings)
+            segs[idx].choose(False)
+            await pilot.pause()
+            check(f"{attr} can be turned off",
+                  getattr(app.engine, attr) is False and app.settings.get(attr) is False, app.settings)
         await pilot.press("escape")
         await pilot.pause()
         check("settings closed", not isinstance(app.screen, avd.SettingsScreen))

@@ -177,14 +177,93 @@ def test_windows_launcher():
     check("finds python installed moments ago (PATH not refreshed)",
           "%localappdata%\\programs\\python\\python3*" in low)
     check("falls back to Chocolatey", "choco install python" in low)
+    check("falls back to the official installer download",
+          "invoke-webrequest" in low and "python-3.12.8-amd64.exe" in low)
+    check("runs the installer unattended, per-user, with PATH",
+          "/quiet installallusers=0 prependpath=1 include_launcher=1" in low)
+    check("re-checks python after the installer", low.count("call :find_python") >= 4)
     check("falls back to the download page", "python.org/downloads" in low)
     check("re-checks after installing", low.count("call :find_python") >= 3)
     check("runs the app with the arguments", "%py% app.py %*" in low)
 
 
+def test_windows_ffmpeg_install():
+    print("windows ffmpeg auto-install")
+    import zipfile
+    tmp = tempfile.mkdtemp()
+    bin_dir = os.path.join(tmp, "bin")
+    os.makedirs(bin_dir)
+    zip_path = os.path.join(tmp, "ffmpeg.zip")
+    with zipfile.ZipFile(zip_path, "w") as z:
+        z.writestr("ffmpeg-7.0-essentials_build/bin/ffmpeg.exe", b"MZ ffmpeg")
+        z.writestr("ffmpeg-7.0-essentials_build/bin/ffprobe.exe", b"MZ ffprobe")
+        z.writestr("ffmpeg-7.0-essentials_build/README.txt", "hi")
+    check("archive extraction pulls ffmpeg.exe + ffprobe.exe",
+          avd.extract_ffmpeg_zip(zip_path, bin_dir) is True)
+    check("ffmpeg.exe written",
+          open(os.path.join(bin_dir, "ffmpeg.exe"), "rb").read() == b"MZ ffmpeg")
+    check("ffprobe.exe written", os.path.isfile(os.path.join(bin_dir, "ffprobe.exe")))
+    check("nothing else written", sorted(os.listdir(bin_dir)) == ["ffmpeg.exe", "ffprobe.exe"],
+          os.listdir(bin_dir))
+    bad = os.path.join(tmp, "bad.zip")
+    open(bad, "wb").write(b"not a zip")
+    check("a bad archive is reported, not raised", avd.extract_ffmpeg_zip(bad, bin_dir) is False)
+    empty = os.path.join(tmp, "empty.zip")
+    with zipfile.ZipFile(empty, "w") as z:
+        z.writestr("readme.txt", "nothing")
+    check("a zip without ffmpeg.exe is reported", avd.extract_ffmpeg_zip(empty, bin_dir) is False)
+
+    fake_bin = tempfile.mkdtemp()
+    log = os.path.join(fake_bin, "winget.log")
+    wg = os.path.join(fake_bin, "winget")
+    open(wg, "w").write(f'#!/bin/sh\necho "$@" >> "{log}"\nexit 0\n')
+    os.chmod(wg, 0o755)
+    old_path = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = fake_bin + os.pathsep + old_path
+        check("winget_install succeeds", avd.winget_install("Gyan.FFmpeg") is True)
+        args = open(log).read().strip()
+        for part in ("install", "--id Gyan.FFmpeg", "--exact", "--source winget", "--silent",
+                      "--accept-package-agreements", "--accept-source-agreements"):
+            check(f"winget args include {part}", part in args, args)
+    finally:
+        os.environ["PATH"] = old_path
+
+    old_path = os.environ.get("PATH", "")
+    try:
+        os.environ["PATH"] = tempfile.mkdtemp()         # no winget here
+        check("winget_install is False without winget", avd.winget_install("Gyan.FFmpeg") is False)
+    finally:
+        os.environ["PATH"] = old_path
+
+    calls = []
+    real_install, real_which = avd.install_ffmpeg_windows, avd.shutil.which
+    avd.install_ffmpeg_windows = lambda: (calls.append(1), False)[1]
+    avd.shutil.which = lambda name: None
+    try:
+        check("ensure_ffmpeg_windows falls back to the static download",
+              avd.ensure_ffmpeg_windows() is False and calls == [1], calls)
+    finally:
+        avd.install_ffmpeg_windows, avd.shutil.which = real_install, real_which
+
+    old_path = os.environ.get("PATH", "")
+    real_bin = avd.local_bin_dir()
+    os.makedirs(real_bin, exist_ok=True)
+    try:
+        os.environ["PATH"] = "/usr/bin"
+        avd.add_local_bin_to_path()
+        check("the app's bin folder is added to PATH",
+              os.environ["PATH"].startswith(real_bin + os.pathsep), os.environ["PATH"])
+        avd.add_local_bin_to_path()
+        check("added only once", os.environ["PATH"].count(real_bin) == 1, os.environ["PATH"])
+    finally:
+        os.environ["PATH"] = old_path
+
+
 def main():
     test_paths()
     test_windows_launcher()
+    test_windows_ffmpeg_install()
     test_kill_on_windows()
     asyncio.run(test_signal_guard())
     asyncio.run(test_open_windows())

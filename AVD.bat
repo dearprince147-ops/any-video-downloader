@@ -62,6 +62,16 @@ choco install python -y
 call :find_python
 if defined PY exit /b 0
 :install_python_web
+set "PYEXE=%TEMP%\python_setup.exe"
+echo Downloading the official Python installer from python.org...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -UseBasicParsing -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe' -OutFile '%PYEXE%' } catch { exit 1 }"
+if exist "%PYEXE%" (
+  echo Installing Python, this takes a minute...
+  "%PYEXE%" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1
+  del "%PYEXE%" >nul 2>&1
+  call :find_python
+  if defined PY exit /b 0
+)
 echo Opening the Python download page...
 start "" "https://www.python.org/downloads/windows/"
 exit /b 0
