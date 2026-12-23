@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.6 - full-screen downloader for Termux, Linux, macOS and Windows.
+Any Video Downloader (AVD) v1.7 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -16,7 +16,7 @@ import argparse, collections, importlib, importlib.util, itertools, json, locale
 import shutil, signal, subprocess, sys, threading, time
 from urllib.parse import urlparse
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.6"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.7"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -2033,8 +2033,10 @@ Segmented { width: auto; height: 1; }
 .panel.wide { width: 76; height: 80%; }
 #plfilter { margin-top: 1; }
 #pllist { height: 1fr; margin-top: 1; }
-SelectionList > .selection-list--button { color: #6b6f7d; }
-SelectionList > .selection-list--button-selected { color: $primary; text-style: bold; }
+SelectionList > .selection-list--button { color: #8a8d98; background: #1d1f25; }
+SelectionList > .selection-list--button-highlighted { color: #8a8d98; background: #1d1f25; }
+SelectionList > .selection-list--button-selected { color: #15161a; background: $primary; text-style: bold; }
+SelectionList > .selection-list--button-selected-highlighted { color: #15161a; background: $primary; text-style: bold; }
 """
 
 

@@ -19,6 +19,20 @@ u    restore last session               q   quit
 
 In the playlist picker: `space` picks a row, `a` all, `n` none, `Esc` closes.
 
+## Screenshots
+
+![The dashboard](docs/dashboard.png)
+
+*A playlist batch and a normal video downloading, one saved, one paused, one waiting,
+one failed with a clear reason.*
+
+| | |
+|---|---|
+| ![Welcome screen](docs/welcome.png) | ![Playlist picker](docs/playlist.png) |
+| First run | Picking from a playlist: filter, All / None, ✓ already downloaded |
+
+![Settings](docs/settings.png)
+
 ## Features
 
 - **Live per-download cards** — speed, ETA, downloaded/total size, which stream
@@ -170,6 +184,7 @@ python app.py --no-update     # skip the daily check
 | **v1.4** | YouTube player-client rotation + 403/429 retries, EJS/JS runtimes, patient network settings, staggered starts, portrait/Shorts labels, unavailable playlist entries skipped, CLI links go through the picker, richer error hints |
 | **v1.5** | optional max-compatibility re-encode, embed metadata/chapters, embed cover art; Windows ffmpeg auto-install and official Python installer fallback |
 | **v1.6** | Windows `avd` command shim in the user PATH (installed by `AVD.bat`, like the yt app's `yt` command) |
+| **v1.7** | README screenshots; playlist checkbox styling (selected rows show a filled box) |
 
 ## Development
 
