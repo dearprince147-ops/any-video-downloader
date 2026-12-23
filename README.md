@@ -25,9 +25,12 @@ In the playlist picker: `space` picks a row, `a` all, `n` none, `Esc` closes.
   (video/audio) is running, a progress bar, and every state the download can be in.
 - **Real pause/resume** — yt-dlp is stopped and the partial file is kept; when the
   server can't resume, the card says so instead of silently starting over.
-- **Queue with retries** — transient failures retry automatically with backoff;
-  permanent ones (private, removed, age-restricted, out of space, disk full…)
-  are explained in plain words.
+- **Queue with retries** — transient failures retry automatically with backoff (a 403
+  stale stream link or a 429 rate limit included); permanent ones (private, removed,
+  age-restricted, out of space, disk full…) are explained in plain words.
+- **YouTube player-client rotation** — YouTube links try the fast, challenge-free
+  `visionos` client first and rotate through `ios_producer`, `android,web` and
+  yt-dlp's defaults across automatic retries. Other sites are untouched.
 - **Survives a restart** — unfinished downloads are remembered and restorable.
 - **Quality picker** — 360p → 4K, plus `Best` (whatever the site has). Resolutions
   your link doesn't offer fall back to the best one that exists. Higher fps always
@@ -41,11 +44,14 @@ In the playlist picker: `space` picks a row, `a` all, `n` none, `Esc` closes.
 - **Playlists** — a pure playlist or channel link opens a picker: one fast listing
   (no formats, no downloads), a filter box, All/None, and only what you tick gets
   queued. A `watch?v=…&list=…` link still downloads just the video unless you tap
-  `Playlist`. Videos already in that playlist's folder are marked and left unticked.
+  `Playlist`. Videos already in that playlist's folder are marked and left unticked,
+  and private/deleted entries are skipped and counted. Links passed on the command
+  line go through the same picker.
 - **Keyboard *and* touch** — every row and button is tappable, so it works with a
   thumb on a phone keyboard-free as well as from a real keyboard.
 - **Keeps yt-dlp fresh** — installs it on first run (pip), checks daily, and only
-  updates while nothing is downloading.
+  updates while nothing is downloading. Uses every JavaScript runtime it finds and
+  allows yt-dlp's remote EJS component when yt-dlp supports it.
 - **Themes for a real terminal** — truecolor, works in a small screen (tested at
   32×18), read-only safe folders, wake-lock while downloading on Android.
 
@@ -154,6 +160,7 @@ python app.py --no-update     # skip the daily check
 | **v1.1** | 4K + `Best`, fps preference fix, audio-only (mp3/wav/keep), `Any Video Downloader/{Video,Audio}` folders, paste button |
 | **v1.2** | playlist picker: list the videos in a playlist, choose what to download, folder per playlist |
 | **v1.3** | cross-platform: Windows paths/config/open-file, ffmpeg+yt-dlp guidance, packaging (`pyproject.toml`, `avd` command, `AVD.bat`) |
+| **v1.4** | YouTube player-client rotation + 403/429 retries, EJS/JS runtimes, patient network settings, staggered starts, portrait/Shorts labels, unavailable playlist entries skipped, CLI links go through the picker, richer error hints |
 
 ## Development
 

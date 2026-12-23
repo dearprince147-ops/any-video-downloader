@@ -3,7 +3,7 @@
 import asyncio, os, re, signal, subprocess, sys, tempfile, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from testlib import avd, check, report
+from testlib import REAL_OPEN_PATH, avd, check, report
 
 
 def test_paths():
@@ -103,10 +103,9 @@ async def test_open_windows():
     app = avd.AVD(eng, avd.Updater(eng, {}), {}, "skip")
     path = os.path.join(tempfile.mkdtemp(), "video.mp4")
     open(path, "wb").write(b"x")
-    had = hasattr(os, "startfile")
-    calls = []
-    if not had:
-        os.startfile = lambda p: calls.append(p)
+    # the UI path: testlib records instead of launching anything
+    recorded = []
+    real_open, avd.open_path = avd.open_path, lambda p: (recorded.append(p), True)[1]
     try:
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause(0.2)
@@ -116,18 +115,31 @@ async def test_open_windows():
             await pilot.pause(0.2)
             app.dash.action_open()
             await pilot.pause(0.2)
-            if not had:
-                check("os.startfile called with the final path", calls == [path], calls)
-            else:
-                check("os.startfile exists and was used", True)
-            # a missing file must not raise
+            check("open asks the opener with the final path", recorded == [path], recorded)
             j.final_path = os.path.join(tempfile.mkdtemp(), "gone.mp4")
             app.dash.action_open()
             await pilot.pause(0.1)
-            check("missing file is ignored", True)
+            check("missing file is ignored", recorded == [path], recorded)
+    finally:
+        avd.open_path = real_open
+
+    # the real opener: Windows uses os.startfile, others use the opener program
+    calls = []
+    had = hasattr(os, "startfile")
+    if not had:
+        os.startfile = lambda p: calls.append(p)
+    try:
+        check("open_path succeeds on a file", REAL_OPEN_PATH(path) is True)
+        if not had:
+            check("windows path calls os.startfile", calls == [path], calls)
     finally:
         if not had:
             del os.startfile
+    real_which, avd.shutil.which = avd.shutil.which, lambda name: None
+    try:
+        check("open_path says False when there is no opener", REAL_OPEN_PATH(path) is False)
+    finally:
+        avd.shutil.which = real_which
 
 
 def test_windows_launcher():

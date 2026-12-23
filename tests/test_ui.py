@@ -3,7 +3,7 @@
 import asyncio, os, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from testlib import avd, check, report
+from testlib import OPENED, avd, check, report
 
 avd.prepare = lambda *a, **k: None          # no first-run installs during the test
 
@@ -21,7 +21,7 @@ def test_parse():
     eng.ytcmd = ["yt-dlp"]
     (job,), _ = eng.add(["https://youtu.be/abc123"])
     job.state = "downloading"
-    eng._parse(job, 'AVD|downloading|1048576|10485760|NA|500000|19|NA|NA|avc1.640028|mp4a.40.2|1080|30|612|'
+    eng._parse(job, 'AVD|downloading|1048576|10485760|NA|500000|19|NA|NA|avc1.640028|mp4a.40.2|1920|1080|30|612|'
                      'Some | Video: "Title"')
     check("downloaded bytes", job.downloaded == 1048576, job.downloaded)
     check("total bytes", job.total == 10485760, job.total)
@@ -45,6 +45,23 @@ def test_parse():
     check("error kept in tail", any(l.startswith("ERROR") for l in job.tail), list(job.tail))
     eng._parse(job, "Resuming download at byte 4096")
     check("resume note", "4.0 KB" in (job.note or ""), job.note)
+
+    print("portrait / Shorts labels")
+
+    def label_for(w, h, vc="avc1.640028", ac="mp4a.40.2", fps=30):
+        eng2 = avd.Engine(tempfile.mkdtemp(), 2, 720)
+        eng2.ytcmd = ["yt-dlp"]
+        (j,), _ = eng2.add(["https://youtu.be/abc"])
+        j.state = "downloading"
+        eng2._parse(j, f"AVD|downloading|100|200|NA|10|1|1|1|{vc}|{ac}|{w}|{h}|{fps}|60|Title")
+        return j.quality
+
+    check("portrait Short 1080x1920 is 1080p, not 1920p", label_for(1080, 1920) == "1080p h264",
+          label_for(1080, 1920))
+    check("landscape 1920x1080 is 1080p", label_for(1920, 1080) == "1080p h264", label_for(1920, 1080))
+    check("720p60 stays 60", label_for(1280, 720, fps=60) == "720p60 h264", label_for(1280, 720, fps=60))
+    check("4K is 2160p", label_for(3840, 2160) == "2160p h264", label_for(3840, 2160))
+    check("audio has no resolution label", label_for(0, 0, vc="none") is None, label_for(0, 0, vc="none"))
 
 
 async def test_ui():
@@ -190,9 +207,12 @@ async def test_ui():
         await pilot.pause()
         check("tapping a card selects it", app.dash.selected is not None)
         hint = list(app.dash.query(avd.Hint))[0]
+        before = len(OPENED)
         await hint.on_click()
         await pilot.pause()
-        check("tapping a hint runs its action", app.is_running)
+        check("tapping the done job's hint calls the opener (recorded, not launched)",
+              len(OPENED) == before + 1 and OPENED[-1] == __file__, (before, OPENED))
+        check("still running", app.is_running)
 
 
 async def test_quit_confirm():
@@ -384,6 +404,86 @@ async def test_playlist_button():
               [j.url for j in eng2.jobs])
 
 
+async def test_playlist_unavailable():
+    print("unavailable playlist entries")
+    data = playlist_data(count=5)
+    data["entries"][1]["title"] = "[Private video]"
+    data["entries"][3]["title"] = "[Deleted video]"
+    app, eng, upd = make_app(tempfile.mkdtemp())
+    real, avd.probe_playlist = avd.probe_playlist, lambda url: (data, None)
+    try:
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause()
+            app.add_links("https://www.youtube.com/playlist?list=PLabc")
+            await pilot.pause(0.4)
+            screen = app.screen
+            lst = screen.query_one(avd.SelectionList)
+            check("private/deleted entries are not listed", lst.option_count == 3, lst.option_count)
+            status = str(screen.query_one("#plstatus").content)
+            check("the status says how many were skipped", "2 private/deleted skipped" in status, status)
+            check("the remaining ones are the right ones", screen.entries[0]["id"] == "v1"
+                  and screen.entries[-1]["id"] == "v5", [e["id"] for e in screen.entries])
+            await pilot.press("escape")
+            await pilot.pause()
+
+        all_gone = playlist_data(count=2)
+        for e in all_gone["entries"]:
+            e["title"] = "[Private video]"
+        app2, eng2, _ = make_app(tempfile.mkdtemp())
+        avd.probe_playlist = lambda url: (all_gone, None)
+        async with app2.run_test(size=(90, 30)) as pilot:
+            await pilot.pause()
+            app2.add_links("https://www.youtube.com/playlist?list=PLabc")
+            await pilot.pause(0.4)
+            status = str(app2.screen.query_one("#plstatus").content)
+            check("a playlist of only private/deleted says so", "private or deleted" in status, status)
+            check("and lists nothing", app2.screen.query_one(avd.SelectionList).option_count == 0)
+            check("download button stays disabled", app2.screen.query_one("#go", avd.Button).disabled)
+    finally:
+        avd.probe_playlist = real
+
+
+async def test_cli_links():
+    print("links passed on the command line")
+    data = playlist_data(count=3)
+    real, avd.probe_playlist = avd.probe_playlist, lambda url: (data, None)
+    try:
+        tmp = tempfile.mkdtemp()
+        eng = avd.Engine(tmp, 2, 720)
+        eng.ytcmd = ["yt-dlp"]
+        app = avd.AVD(eng, avd.Updater(eng, {}), {}, "skip", pending="https://vimeo.com/12345")
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause(0.3)
+            check("a plain link is queued", [j.url for j in eng.jobs] == ["https://vimeo.com/12345"],
+                  [j.url for j in eng.jobs])
+            check("and shown on the dashboard", len(app.dash.cards) == 1, len(app.dash.cards))
+
+        tmp = tempfile.mkdtemp()
+        eng = avd.Engine(tmp, 2, 720)
+        eng.ytcmd = ["yt-dlp"]
+        app = avd.AVD(eng, avd.Updater(eng, {}), {}, "skip",
+                       pending="https://www.youtube.com/playlist?list=PLabc")
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause(0.3)
+            check("a playlist link opens the picker (not a single video job)",
+                  isinstance(app.screen, avd.PlaylistScreen), type(app.screen).__name__)
+            check("and queues nothing yet", not eng.jobs, eng.jobs)
+            check("the picker has the entries", app.screen.query_one(avd.SelectionList).option_count == 3)
+
+        tmp = tempfile.mkdtemp()
+        eng = avd.Engine(tmp, 2, 720)
+        eng.ytcmd = ["yt-dlp"]
+        app = avd.AVD(eng, avd.Updater(eng, {}), {}, "skip",
+                       pending="https://vimeo.com/1 https://vimeo.com/2 notalink")
+        async with app.run_test(size=(90, 30)) as pilot:
+            await pilot.pause(0.3)
+            check("several links and junk are handled like a paste",
+                  [j.url for j in eng.jobs] == ["https://vimeo.com/1", "https://vimeo.com/2"],
+                  [j.url for j in eng.jobs])
+    finally:
+        avd.probe_playlist = real
+
+
 def main():
     test_parse()
     asyncio.run(test_ui())
@@ -392,6 +492,8 @@ def main():
     asyncio.run(test_playlist_picker())
     asyncio.run(test_playlist_edge_cases())
     asyncio.run(test_playlist_button())
+    asyncio.run(test_playlist_unavailable())
+    asyncio.run(test_cli_links())
     return report("ui")
 
 

@@ -23,6 +23,22 @@ avd = load()
 assert avd.CONF_DIR == CONF, avd.CONF_DIR
 assert avd.OUT_DIR == OUT, avd.OUT_DIR
 
+# Tests must never launch an external app (termux-open / xdg-open / startfile):
+# on a phone that pops the system "Open with" dialog. Record instead.
+OPENED = []
+REAL_OPEN_PATH = avd.open_path
+
+
+def _record_open(path):
+    OPENED.append(path)
+    return True
+
+
+avd.open_path = _record_open
+
+# nor should tests take an Android wake lock
+avd.wake_lock = lambda on: False
+
 FAILED = []
 
 

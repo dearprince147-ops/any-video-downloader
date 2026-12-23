@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.3 - full-screen downloader for Termux, Linux, macOS and Windows.
+Any Video Downloader (AVD) v1.4 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -14,8 +14,9 @@ In the app: paste a link anywhere or press a, s for settings, ? for all keys.
 
 import argparse, collections, importlib, importlib.util, itertools, json, locale, os, re
 import shutil, signal, subprocess, sys, threading, time
+from urllib.parse import urlparse
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.3"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.4"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -41,9 +42,19 @@ def ffmpeg_hint(is_termux=IS_TERMUX, is_windows=IS_WINDOWS):
     return "install it first, e.g. sudo apt install ffmpeg  /  brew install ffmpeg"
 
 
+def js_runtime_hint(is_termux=IS_TERMUX, is_windows=IS_WINDOWS):
+    if is_termux:
+        return "pkg install nodejs"
+    if is_windows:
+        return "winget install DenoLand.Deno  (or: winget install OpenJS.NodeJS.LTS)"
+    return "install deno or nodejs, e.g. sudo apt install nodejs  /  brew install deno"
+
+
 APP_FOLDER = "Any Video Downloader"
 PLAYLISTS_DIR = "Playlists"
 MAX_PLAYLIST = 500                              # more than this and the picker gets unusable
+UNAVAILABLE_TITLES = {"[private video]", "[deleted video]", "private video", "deleted video",
+                       "[unavailable video]", "unavailable video"}
 PLAYLIST_PATHS = ("/playlist", "/sets/", "/channel/", "/user/", "/c/", "/@", "/albums", "/album",
                   "/show/", "/series/")
 DOWNLOADS, _OUT_DIR, _CONF_DIR = resolve_paths(IS_TERMUX, IS_WINDOWS, HOME, os.environ.get("APPDATA"))
@@ -60,8 +71,16 @@ DEFAULT_AUDIO, DEFAULT_BITRATE = "mp3", 192
 FORMAT = "bv*+ba/b"
 DEFAULT_PARALLEL, MAX_PARALLEL = 2, 8
 AUTO_RETRIES, RETRY_BACKOFF = 3, (5, 15, 30)
+RATE_LIMIT_BACKOFF = (30, 60, 120)                 # 429s need a longer rest
 STALL_TIMEOUT = int(os.environ.get("AVD_STALL_TIMEOUT", "90"))
+START_STAGGER = 0.3                               # seconds between starting queued jobs
 UPDATE_EVERY_HOURS, MIN_FREE_MB = 24, 300
+
+# YouTube player clients, tried in order across automatic retries. visionos needs no JS
+# player challenge; it can't play "made for kids" videos, hence the fallbacks - the
+# last attempt leaves yt-dlp's own defaults alone.
+YOUTUBE_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+YOUTUBE_CLIENTS = ("visionos", "ios_producer", "android,web")
 RUNNING_STATES = ("starting", "downloading", "processing", "stopping")
 UNFINISHED_STATES = RUNNING_STATES + ("queued", "paused", "retrying")
 ALL_STATES = UNFINISHED_STATES + ("done", "failed", "cancelled")
@@ -254,31 +273,38 @@ def ytdlp_version(cmd):
     except (OSError, subprocess.SubprocessError):
         return None
 
-def ytdlp_supports(cmd, flag):
-    try:
-        r = subprocess.run(cmd + ["--help"], capture_output=True, text=True, timeout=60)
-        return flag in r.stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
+def find_js_runtimes():
+    """Every JavaScript runtime yt-dlp knows, in yt-dlp's own priority order."""
+    return [name for exe, name in (("deno", "deno"), ("node", "node"), ("qjs", "quickjs"),
+                                    ("bun", "bun")) if shutil.which(exe)]
+
 
 def find_js_runtime():
     """Return the yt-dlp runtime name (deno/node/bun/quickjs) that is installed, or None."""
-    for exe, name in (("deno", "deno"), ("node", "node"), ("bun", "bun"), ("qjs", "quickjs")):
-        if shutil.which(exe):
-            return name
-    return None
+    found = find_js_runtimes()
+    return found[0] if found else None
+
 
 def js_flags(cmd, settings):
-    """--js-runtimes flags; the slow 'yt-dlp --help' probe runs once per yt-dlp version."""
-    js = find_js_runtime()
-    if not js or js == "deno":
-        return []
-    key = f"{installed_version() or shutil.which('yt-dlp')}|{js}"
+    """--js-runtimes / --remote-components flags; the slow 'yt-dlp --help' probe is cached
+    per yt-dlp version. deno is yt-dlp's default runtime, so only the others need saying."""
+    runtimes = find_js_runtimes()
+    key = f"{installed_version() or shutil.which('yt-dlp')}|{','.join(runtimes)}"
     cache = settings.get("js_probe")
-    if not isinstance(cache, dict) or cache.get("key") != key:
-        cache = {"key": key, "ok": ytdlp_supports(cmd, "--js-runtimes")}
+    if (not isinstance(cache, dict) or cache.get("key") != key
+            or not isinstance(cache.get("flags"), dict)):
+        ok, out = run_quiet(list(cmd) + ["--help"], timeout=60)
+        cache = {"key": key, "flags": {"--js-runtimes": bool(ok and "--js-runtimes" in out),
+                                        "--remote-components": bool(ok and "--remote-components" in out)}}
         settings["js_probe"] = cache
-    return ["--js-runtimes", js] if cache.get("ok") else []
+    flags = []
+    if cache["flags"].get("--js-runtimes"):
+        for name in runtimes:
+            if name != "deno":
+                flags += ["--js-runtimes", name]
+    if cache["flags"].get("--remote-components") and runtimes:
+        flags += ["--remote-components", "ejs:github"]
+    return flags
 
 def wake_lock(on):
     exe = shutil.which("termux-wake-lock" if on else "termux-wake-unlock")
@@ -290,6 +316,19 @@ def wake_lock(on):
     except (OSError, subprocess.SubprocessError):
         return False
 
+
+
+def open_path(path):
+    """Open a finished file with the system's handler. False when there is none."""
+    if hasattr(os, "startfile"):                       # Windows
+        os.startfile(path)
+        return True
+    opener = shutil.which("termux-open") or shutil.which("xdg-open") or shutil.which("open")
+    if not opener:
+        return False
+    subprocess.Popen([opener, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
 
 
 def read_clipboard():
@@ -310,6 +349,18 @@ def read_clipboard():
     return None
 
 
+def is_youtube_url(url):
+    host = (urlparse(url or "").hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in YOUTUBE_HOSTS)
+
+
+def youtube_client_arg(url, attempt):
+    """--extractor-args for a YouTube link, rotated across automatic retries."""
+    if not is_youtube_url(url) or attempt >= len(YOUTUBE_CLIENTS):
+        return []
+    return ["--extractor-args", f"youtube:player_client={YOUTUBE_CLIENTS[attempt]}"]
+
+
 def is_pure_playlist(url):
     """A link that is *only* a list of videos - safe to open the picker for without asking."""
     u = url.lower()
@@ -327,6 +378,10 @@ def safe_name(title):
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", str(title or ""))
     name = re.sub(r"\s+", " ", name).strip(" .")
     return name[:60] or "Playlist"
+
+
+def is_unavailable(entry):
+    return (entry.get("title") or "").strip().lower() in UNAVAILABLE_TITLES
 
 
 def parse_playlist_json(data, url):
@@ -404,6 +459,7 @@ def ensure_storage(out_dir):
 
 
 UPDATE_HINT = " (try updating in settings)"
+RATE_LIMIT_RE = re.compile(r"http error 429|too many requests|rate.?limit", re.I)
 PERMANENT_ERRORS = [
     (r"no space left on device|errno 28", "Out of storage space", False),
     (r"permission denied|errno 13|read-only file system", "Cannot write to the save folder", False),
@@ -414,10 +470,17 @@ PERMANENT_ERRORS = [
     (r"sign in to confirm|not a bot|login required|please log in", "Site asks for sign-in / bot check", True),
     (r"members-only|join this channel|premium", "Members-only / premium video", False),
     (r"age-restricted|confirm your age|inappropriate for some users", "Age-restricted (needs login)", False),
-    (r"http error 404", "Not found (HTTP 404)", False),
-    (r"http error 403|forbidden", "Access denied (HTTP 403)", True),
+    (r"premieres in|live event will begin", "Not available yet", False),
+    (r"copyright", "Blocked for copyright", False),
+    (r"ffmpeg not found|ffmpeg is not installed|ffprobe and ffmpeg", "ffmpeg is missing", False),
+    (r"http error 404|http error 410", "Not found (HTTP 404)", False),
+]
+# "the site gave us nothing usable" - on YouTube another player client often fixes it,
+# so these are retried with the next client first (see youtube_client_arg).
+CLIENT_ERRORS = [
     (r"requested format is not available|no video formats found", "No downloadable format found", True),
     (r"unable to extract|nsig|signature extraction|challenge", "Site changed; extractor failed", True),
+    (r"failed to extract any player response|all player responses are invalid", "Site changed; extractor failed", True),
 ]
 TRANSIENT_RE = re.compile(
     r"timed out|timeout|connection (reset|refused|aborted)|reset by peer|remote end closed|incompleteread"
@@ -435,11 +498,24 @@ def classify_failure(job, rc):
     for pat, msg, hint in PERMANENT_ERRORS:
         if re.search(pat, text):
             return msg + (UPDATE_HINT if hint else ""), raw, False
+    for pat, msg, hint in CLIENT_ERRORS:
+        if re.search(pat, text):
+            if is_youtube_url(job.url) and job.attempt < len(YOUTUBE_CLIENTS):
+                return "Trying another YouTube client", raw, True
+            return msg + (UPDATE_HINT if hint else ""), raw, False
     if rc is not None and rc < 0:
         why = "; Android may have stopped it" if IS_TERMUX else ""
         return f"yt-dlp was killed (signal {-rc}){why}", raw, True
+    if RATE_LIMIT_RE.search(text):
+        return "Rate-limited by the site (lower downloads at once, retry in a few minutes)", raw, True
+    if re.search(r"http error 403|forbidden", text):
+        # a refused stream link is often stale - a retry gets a fresh extraction
+        hint = " (retry later or update yt-dlp in settings)" if job.attempt >= AUTO_RETRIES else ""
+        return "Stream link refused (HTTP 403)" + hint, raw, True
     if TRANSIENT_RE.search(text):
         return "Network problem", raw, True
+    if is_youtube_url(job.url) and job.attempt < len(YOUTUBE_CLIENTS):
+        return "Trying another YouTube client", raw, True          # unknown failure: next client may work
     return raw[:80], raw, False
 
 
@@ -503,6 +579,7 @@ class Engine:
         self.jobs = []
         self.lock = threading.RLock()
         self.dirty = False
+        self._last_start = 0.0
         self.free_bytes = None
         self.low_space = False
         self._space_t = 0.0
@@ -649,10 +726,11 @@ class Engine:
             if not self.ready or self.hold or self.low_space:
                 return
             for j in self.jobs:
-                if running >= self.parallel:
+                if running >= self.parallel or now - self._last_start < START_STAGGER:
                     break
                 if j.state == "queued":
                     self._start(j)
+                    self._last_start = now
                     running += 1
 
     # ---- process handling ---------------------------------------------------------------
@@ -671,7 +749,7 @@ class Engine:
         tmpl = ("download:AVD|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s"
                 "|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
                 "|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.vcodec)s|%(info.acodec)s"
-                "|%(info.height)s|%(info.fps)s|%(info.duration)s|%(info.title)s")
+                "|%(info.width)s|%(info.height)s|%(info.fps)s|%(info.duration)s|%(info.title)s")
         cmd = list(self.ytcmd)
         if j.audio:
             # best audio stream, m4a preferred so "keep" gives a file every player opens
@@ -686,11 +764,13 @@ class Engine:
             sort = ["res" if j.res == BEST else f"res:{j.res}", "fps",
                     *([] if j.res == BEST or j.res > 1080 else ["vcodec:h264"]), "acodec:aac"]
             cmd += ["-f", FORMAT, "-S", ",".join(sort)]
-        return (cmd + [
+        frags = max(2, min(4, 16 // max(1, self.parallel)))
+        return (cmd + youtube_client_arg(j.url, j.attempt) + [
             "--merge-output-format", "mp4",
             "--no-playlist", "--newline", "--windows-filenames",
-            "--retries", "10", "--fragment-retries", "10", "--socket-timeout", "30",
-            "-N", "4",
+            "--retries", "15", "--fragment-retries", "15", "--socket-timeout", "60",
+            "--http-chunk-size", "10M", "--buffer-size", "64K",
+            "-N", str(frags),
             "-o", os.path.join(self.job_dir(j), f"%(title).150B [%(id)s]{suffix}.%(ext)s"),
             "--progress-template", tmpl,
             "--progress-template", "postprocess:AVD|PP|%(progress.status)s|%(progress.postprocessor)s",
@@ -763,7 +843,7 @@ class Engine:
 
     def _parse(self, j, line):
         if line.startswith("AVD|"):
-            p = line.split("|", 14)
+            p = line.split("|", 15)
             if p[1] == "PP":
                 if len(p) > 3 and p[2] == "started":
                     j.state = "processing"
@@ -771,7 +851,7 @@ class Engine:
                     j.phase = ("Merging video + audio" if name == "Merger" else
                                "Fixing container" if name.startswith("Fixup") else "Finalizing file")
                 return
-            if len(p) < 15:
+            if len(p) < 16:
                 return
             with self.lock:
                 if j.state in ("starting", "downloading"):
@@ -787,14 +867,15 @@ class Engine:
                 j.total, j.total_est = (tot, False) if tot else (est, True) if est else (None, False)
                 j.frag_i = int(num(p[7])) if num(p[7]) is not None else None
                 j.frag_n = int(num(p[8])) if num(p[8]) is not None else None
-                title = clean(p[14])
+                title = clean(p[15])
                 if title and title != "NA":
                     j.title = title
-                h, fps = num(p[11]), num(p[12])
-                j.duration = num(p[13]) or j.duration
+                w, h, fps = num(p[11]), num(p[12]), num(p[13])
+                j.duration = num(p[14]) or j.duration
                 if h and not j.quality and kind in ("video", "both"):
                     codec = codec_name(vc)
-                    j.quality = f"{int(h)}p{int(fps) if fps and fps > 30 else ''}" + (f" {codec}" if codec else "")
+                    side = int(min(x for x in (w, h) if x))     # a 1080x1920 Short is 1080p
+                    j.quality = f"{side}p{int(fps) if fps and fps > 30 else ''}" + (f" {codec}" if codec else "")
                 now = time.time()
                 if p[1] == "downloading":
                     j.samples.append((now, j.downloaded))
@@ -872,19 +953,22 @@ class Engine:
                 friendly, raw, transient = classify_failure(j, rc)
                 j.error_raw = raw
                 if transient and j.attempt < AUTO_RETRIES:
-                    self._schedule_retry(j, friendly)
+                    backoff = (RATE_LIMIT_BACKOFF if RATE_LIMIT_RE.search((raw or "").lower())
+                               else RETRY_BACKOFF)
+                    self._schedule_retry(j, friendly, backoff)
                 else:
                     j.state, j.error = "failed", friendly
                     log(f"#{j.id} FAILED rc={rc}: {friendly} | {raw}")
                     self.event(f"Failed: {friendly}", "bad")
             self.dirty = True
 
-    def _schedule_retry(self, j, why):
+    def _schedule_retry(self, j, why, backoff=None):
         j.attempt += 1
         if j.attempt > AUTO_RETRIES:
             j.state, j.error = "failed", why + " (gave up after retries)"
             return
-        wait = RETRY_BACKOFF[min(j.attempt - 1, len(RETRY_BACKOFF) - 1)]
+        waits = backoff or RETRY_BACKOFF
+        wait = waits[min(j.attempt - 1, len(waits) - 1)]
         j.state, j.retry_at, j.error = "retrying", time.time() + wait, why
         log(f"#{j.id} retry {j.attempt}/{AUTO_RETRIES} in {wait}s ({why})")
 
@@ -980,7 +1064,7 @@ def prepare(engine, updater, settings, mode):
                 step("Installing nodejs for YouTube…")
                 pkg_install("nodejs")
             if not find_js_runtime():
-                engine.event("No JavaScript runtime: YouTube may fail", "warn")
+                engine.event(f"No JavaScript runtime: YouTube may fail. {js_runtime_hint()}", "warn")
         if ytdlp_cmd() is None:
             step("Installing yt-dlp (first run)…")
             if importlib.util.find_spec("pip") is None:
@@ -1320,8 +1404,14 @@ class PlaylistScreen(ModalScreen):
             status.update(Text(error or "Couldn't read that link", style=RED))
             return
         kind, title, entries = parse_playlist_json(data, self.url)
+        skipped = 0
+        if kind == "playlist":
+            usable = [e for e in entries if not is_unavailable(e)]
+            skipped = len(entries) - len(usable)
+            entries = usable
         if not entries:
-            status.update(Text("Nothing to list here", style=RED))
+            status.update(Text("Every video in here is private or deleted" if skipped
+                               else "Nothing to list here", style=RED))
             return
         self.kind, self.entries = kind, entries
         self.pl_title = safe_name(title) if kind == "playlist" else ""
@@ -1335,7 +1425,8 @@ class PlaylistScreen(ModalScreen):
         what = f"{self.pl_title} · " if self.pl_title else ""
         more = f" (showing the first {MAX_PLAYLIST} of {MAX_PLAYLIST + dropped})" if dropped else ""
         note = f" · {len(self.have)} already here" if self.have else ""
-        status.update(Text(f"{what}{len(self.entries)} to choose from{more}{note}. "
+        gone = f" · {skipped} private/deleted skipped" if skipped else ""
+        status.update(Text(f"{what}{len(self.entries)} to choose from{more}{note}{gone}. "
                            "Space picks, a all, n none", style=MUTED))
 
     def _already_here(self):
@@ -1728,18 +1819,11 @@ class Dashboard(Screen):
         j = self.selected
         if not (j and j.state == "done" and j.final_path and os.path.isfile(j.final_path)):
             return
-        if hasattr(os, "startfile"):                       # Windows
-            try:
-                os.startfile(j.final_path)
-            except OSError as e:
-                self.notify(f"Couldn't open it: {e.strerror}", severity="warning")
-            return
-        opener = shutil.which("termux-open") or shutil.which("xdg-open") or shutil.which("open")
-        if opener:
-            subprocess.Popen([opener, j.final_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-        else:
-            self.notify("No app found to open it", severity="warning")
+        try:
+            if not open_path(j.final_path):
+                self.notify("No app found to open it", severity="warning")
+        except OSError as e:
+            self.notify(f"Couldn't open it: {e.strerror}", severity="warning")
 
 
 CSS = """
@@ -1788,10 +1872,11 @@ class AVD(App):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [Binding("ctrl+c,ctrl+q", "request_quit", priority=True)]
 
-    def __init__(self, engine, updater, settings, mode, warning=None):
+    def __init__(self, engine, updater, settings, mode, warning=None, pending=""):
         super().__init__()
         self.engine, self.updater, self.settings = engine, updater, settings
         self.mode, self.warning = mode, warning
+        self.pending = pending               # links passed on the command line
         self.dash, self.setup_thread = Dashboard(), None
         self.locked, self.busy_at, self.saved_at = False, 0.0, 0.0
 
@@ -1817,6 +1902,13 @@ class AVD(App):
             target=prepare, args=(self.engine, self.updater, self.settings, self.mode), daemon=True)
         self.setup_thread.start()
         self.set_interval(0.2, self.tick)
+        if self.pending:                     # after the first refresh, so screens exist
+            self.call_after_refresh(self._add_pending)
+
+    def _add_pending(self):
+        text, self.pending = self.pending, ""
+        if text:
+            self.add_links(text)
 
     def tick(self):
         e, now = self.engine, time.time()
@@ -1930,9 +2022,9 @@ def main(args):
         engine.audio_bitrate = settings["audio_bitrate"]
     saved = load_json(QUEUE_PATH, [])
     engine.parked = [it for it in saved if isinstance(it, dict) and it.get("url")] if isinstance(saved, list) else []
-    engine.add(parse_links(" ".join(args.links))[0])
     updater = Updater(engine, settings)
-    app = AVD(engine, updater, settings, "force" if args.update else "skip" if args.no_update else "auto", warning)
+    app = AVD(engine, updater, settings, "force" if args.update else "skip" if args.no_update else "auto", warning,
+               pending=" ".join(args.links))
     try:
         app.run()
     finally:

@@ -7,9 +7,11 @@ from testlib import avd, check, report
 
 
 def fake_ytdlp(tmp, rc=0, error=None, delay=0.0, audio=False, fake_size=1024,
-               vc="avc1.640028", ac="mp4a.40.2"):
+               vc="avc1.640028", ac="mp4a.40.2", w=1280, h=720,
+               fail_first=0, fail_error="http error 403: forbidden", record=None):
     """A stand-in that speaks the same progress-template protocol as yt-dlp."""
     path = os.path.join(tmp, "fake_ytdlp.py")
+    counter = os.path.join(tmp, "fail_count")
     tail = ("""
             print("AVD|PP|started|ExtractAudio", flush=True)
             target = target.replace(".webm", ".mp3")
@@ -20,8 +22,18 @@ def fake_ytdlp(tmp, rc=0, error=None, delay=0.0, audio=False, fake_size=1024,
     """)
     with open(path, "w") as f:
         f.write(textwrap.dedent(f"""
-            import sys, time
+            import os, sys, time
             args = sys.argv[1:]
+            if {record!r}:
+                with open({record!r}, "a") as fh:
+                    fh.write(" ".join(args) + "\\n")
+            if {fail_first!r}:
+                counter = {counter!r}
+                n = int(open(counter).read()) if os.path.exists(counter) else 0
+                open(counter, "w").write(str(n + 1))
+                if n < {fail_first!r}:
+                    print("ERROR: {fail_error}", flush=True)
+                    sys.exit(1)
             out = args[args.index("-o") + 1] if "-o" in args else "out.mp4"
             target = (out.replace("%(title).150B", "Fake Title").replace("%(id)s", "abc123")
                          .replace("%(ext)s", "webm" if {audio!r} else "mp4"))
@@ -31,8 +43,8 @@ def fake_ytdlp(tmp, rc=0, error=None, delay=0.0, audio=False, fake_size=1024,
                 print("ERROR: {error}", flush=True)
                 sys.exit({rc})
             print("[download] Destination: " + target, flush=True)
-            print("AVD|downloading|524288|4194304|NA|262144|7|1|4|{vc}|{ac}|720|30|300|Fake Title", flush=True)
-            print("AVD|downloading|4194304|4194304|NA|262144|0|4|4|{vc}|{ac}|720|30|300|Fake Title", flush=True)
+            print("AVD|downloading|524288|4194304|NA|262144|7|1|4|{vc}|{ac}|{w}|{h}|30|300|Fake Title", flush=True)
+            print("AVD|downloading|4194304|4194304|NA|262144|0|4|4|{vc}|{ac}|{w}|{h}|30|300|Fake Title", flush=True)
             {tail}
             with open(target, "wb") as fh:
                 fh.write(b"x" * {fake_size})
@@ -44,6 +56,8 @@ def fake_ytdlp(tmp, rc=0, error=None, delay=0.0, audio=False, fake_size=1024,
 def fake_cmd(tmp, audio=False, **kw):
     kw.setdefault("vc", "none" if audio else "avc1.640028")
     kw.setdefault("ac", "mp4a.40.2")
+    kw.setdefault("w", 0 if audio else 1280)
+    kw.setdefault("h", 0 if audio else 720)
     return [sys.executable, fake_ytdlp(tmp, audio=audio, **kw)]
 
 
@@ -306,11 +320,257 @@ def test_playlist_json():
           == [{"url": "https://asked", "title": "One", "id": "", "duration": None}])
 
 
+def test_youtube_clients():
+    print("youtube player clients")
+    for url, expected in (("https://www.youtube.com/watch?v=abc", True),
+                           ("https://youtu.be/abc", True),
+                           ("https://m.youtube.com/watch?v=abc", True),
+                           ("https://music.youtube.com/watch?v=abc", True),
+                           ("https://www.youtube-nocookie.com/embed/abc", True),
+                           ("https://notyoutube.com/watch?v=abc", False),
+                           ("https://vimeo.com/12345", False),
+                           ("https://youtube.com.evil.example/watch?v=abc", False),
+                           ("", False)):
+        check(f"is_youtube_url({url!r}) == {expected}", avd.is_youtube_url(url) == expected)
+    check("attempt 0 uses visionos",
+          avd.youtube_client_arg("https://youtu.be/x", 0) == ["--extractor-args", "youtube:player_client=visionos"],
+          avd.youtube_client_arg("https://youtu.be/x", 0))
+    check("attempt 1 uses ios_producer",
+          avd.youtube_client_arg("https://youtu.be/x", 1) == ["--extractor-args", "youtube:player_client=ios_producer"])
+    check("attempt 2 uses android,web",
+          avd.youtube_client_arg("https://youtu.be/x", 2) == ["--extractor-args", "youtube:player_client=android,web"])
+    check("attempt 3 leaves yt-dlp defaults alone", avd.youtube_client_arg("https://youtu.be/x", 3) == [])
+    check("other sites get no youtube args", avd.youtube_client_arg("https://vimeo.com/123", 0) == [])
+
+    eng = engine_with(tempfile.mkdtemp(), ["yt-dlp"])
+    (j,), _ = eng.add(["https://www.youtube.com/watch?v=abc"])
+    for attempt, client in enumerate(avd.YOUTUBE_CLIENTS + (None,)):
+        j.attempt = attempt
+        cmd = eng.build_cmd(j)
+        has = "--extractor-args" in cmd
+        if client is None:
+            check(f"attempt {attempt}: no extractor args", not has, cmd)
+        else:
+            check(f"attempt {attempt}: player_client={client}",
+                  has and cmd[cmd.index("--extractor-args") + 1] == f"youtube:player_client={client}", cmd)
+    (other,), _ = eng.add(["https://vimeo.com/123"])
+    check("non-youtube job never gets extractor args", "--extractor-args" not in eng.build_cmd(other))
+
+
+def test_network_flags():
+    print("network flags (patient like the yt app)")
+    eng = engine_with(tempfile.mkdtemp(), ["yt-dlp"])
+    eng.parallel = 2
+    (j,), _ = eng.add(["https://vimeo.com/123"])
+    cmd = eng.build_cmd(j)
+    pairs = [(cmd[i], cmd[i + 1]) for i in range(len(cmd) - 1)]
+    check("--retries 15", ("--retries", "15") in pairs, pairs)
+    check("--fragment-retries 15", ("--fragment-retries", "15") in pairs, pairs)
+    check("--socket-timeout 60", ("--socket-timeout", "60") in pairs, pairs)
+    check("--http-chunk-size 10M", ("--http-chunk-size", "10M") in pairs, pairs)
+    check("--buffer-size 64K", ("--buffer-size", "64K") in pairs, pairs)
+    check("-N scales with parallel (2 -> 4)", ("-N", "4") in pairs, pairs)
+    eng.parallel = 8
+    cmd8 = eng.build_cmd(j)
+    check("-N scales with parallel (8 -> 2)", cmd8[cmd8.index("-N") + 1] == "2", cmd8[cmd8.index("-N") + 1])
+    eng.parallel = 1
+    check("-N is capped at 4 for a single download", eng.build_cmd(j)[eng.build_cmd(j).index("-N") + 1] == "4",
+          eng.build_cmd(j)[eng.build_cmd(j).index("-N") + 1])
+
+
+def test_403_retry():
+    print("403 is a stale stream link: retried with a new client")
+    work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+    log_path = os.path.join(work, "calls.txt")
+    eng = engine_with(out, fake_cmd(work, fail_first=1, record=log_path))
+    eng.parallel = 2
+    old_backoff = avd.RETRY_BACKOFF
+    avd.RETRY_BACKOFF = (0, 0, 0)
+    try:
+        (j,), _ = eng.add(["https://www.youtube.com/watch?v=abc"])
+        wait(eng, ("done", "failed"))
+        check("403 retried and then succeeded", j.state == "done", f"{j.state} {j.error} {j.error_raw}")
+        check("one retry was needed", j.attempt == 1, j.attempt)
+        calls = open(log_path).read().splitlines()
+        check("two yt-dlp runs happened", len(calls) == 2, len(calls))
+        check("first run asked for visionos",
+              any("player_client=visionos" in c for c in calls[:1]), calls[:1])
+        check("second run rotated to ios_producer",
+              any("player_client=ios_producer" in c for c in calls[1:2]), calls[1:2])
+        check("the redirect error is the friendly one", j.error is None, j.error)
+    finally:
+        avd.RETRY_BACKOFF = old_backoff
+
+    print("403 after every attempt still fails, with the right words")
+    work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+    eng = engine_with(out, fake_cmd(work, rc=1, error="http error 403: forbidden"))
+    avd.RETRY_BACKOFF = (0, 0, 0)
+    try:
+        (j2,), _ = eng.add(["https://www.youtube.com/watch?v=abc"])
+        wait(eng, ("failed",))
+        check("ends failed", j2.state == "failed", j2.state)
+        check("message says what happened", "403" in (j2.error or ""), j2.error)
+        check("retried 3 times first", j2.attempt == avd.AUTO_RETRIES, j2.attempt)
+    finally:
+        avd.RETRY_BACKOFF = old_backoff
+
+
+def test_client_rotation_on_extraction_error():
+    print("extraction failure rotates the youtube client")
+    old_backoff = avd.RETRY_BACKOFF
+    avd.RETRY_BACKOFF = (0, 0, 0)
+    try:
+        work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+        record = os.path.join(work, "calls.txt")
+        eng = engine_with(out, fake_cmd(work, rc=1, error="Failed to extract any player response",
+                                         record=record))
+        (j,), _ = eng.add(["https://www.youtube.com/watch?v=abc"])
+        wait(eng, ("failed", "done"))
+        calls = open(record).read().splitlines()
+        clients = [c.split("player_client=")[1].split()[0] if "player_client=" in c else None for c in calls]
+        check("all four attempts ran", len(clients) == 4, clients)
+        check("clients rotated in order", clients == ["visionos", "ios_producer", "android,web", None], clients)
+        check("fails after the last attempt", j.state == "failed", j.state)
+        check("final message is the permanent one", j.error == "Site changed; extractor failed (try updating in settings)",
+              j.error)
+
+        work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+        record = os.path.join(work, "calls.txt")
+        eng2 = engine_with(out, fake_cmd(work, rc=1, error="Failed to extract any player response",
+                                          record=record))
+        (v,), _ = eng2.add(["https://vimeo.com/123"])
+        wait(eng2, ("failed", "done"))
+        check("a non-youtube job does not rotate", len(open(record).read().splitlines()) == 1,
+              open(record).read())
+        check("and fails with the same message", v.error == "Site changed; extractor failed (try updating in settings)",
+              v.error)
+    finally:
+        avd.RETRY_BACKOFF = old_backoff
+
+
+def test_rate_limit_backoff():
+    print("rate limit (429) waits longer than a normal retry")
+    old_rl, old_b = avd.RATE_LIMIT_BACKOFF, avd.RETRY_BACKOFF
+    avd.RATE_LIMIT_BACKOFF = (20, 40, 80)
+    avd.RETRY_BACKOFF = (0, 0, 0)
+    try:
+        work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+        eng = engine_with(out, fake_cmd(work, rc=1, error="HTTP Error 429: Too Many Requests"))
+        (j,), _ = eng.add(["https://www.youtube.com/watch?v=abc"])
+        wait(eng, ("retrying", "failed", "done"))
+        left = j.retry_at - time.time()
+        check("classified as rate-limited", (j.error or "").startswith("Rate-limited by the site"), j.error)
+        check("waits for the rate-limit backoff (20s), not 0s", 17 <= left <= 21, left)
+        check("says what to do", "lower downloads at once" in (j.error or ""), j.error)
+    finally:
+        avd.RATE_LIMIT_BACKOFF, avd.RETRY_BACKOFF = old_rl, old_b
+
+
+def test_error_hints():
+    print("error messages and hints")
+    cases = [
+        ("ERROR: unable to download video data: HTTP Error 403: Forbidden", 0, "Stream link refused (HTTP 403)"),
+        ("ERROR: unable to download video data: HTTP Error 403: Forbidden", 3,
+         "Stream link refused (HTTP 403) (retry later or update yt-dlp in settings)"),
+        ("ERROR: Unable to download webpage: HTTP Error 429: Too Many Requests", 0, "Rate-limited by the site"),
+        ("ERROR: [youtube] x: Video unavailable", 0, "Video unavailable"),
+        ("ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video", 0,
+         "Video is private"),
+        ("ERROR: [youtube] x: Sign in to confirm you're not a bot", 0, "Site asks for sign-in / bot check"),
+        ("ERROR: [youtube] x: This video is not available in your country", 0, "Video unavailable"),
+        ("ERROR: [youtube] x: This video is blocked for copyright reasons", 0, "Blocked for copyright"),
+        ("ERROR: [youtube] x: Premieres in 2 days", 0, "Not available yet"),
+        ("ERROR: ffmpeg not found. Please install or provide the path using --ffmpeg-location", 0,
+         "ffmpeg is missing"),
+        ("ERROR: HTTP Error 410: Gone", 0, "Not found (HTTP 404)"),
+        ("ERROR: [youtube] x: Requested format is not available", 3,
+         "No downloadable format found (try updating in settings)"),
+    ]
+    for msg, attempt, expected in cases:
+        job = avd.Job("https://www.youtube.com/watch?v=x")
+        job.state, job.attempt, job.tail = "downloading", attempt, [msg]
+        got, raw, transient = avd.classify_failure(job, 1)
+        check(f"{msg[7:52]:46} -> {expected[:44]}", got.startswith(expected), got)
+    job = avd.Job("https://vimeo.com/1")
+    job.state, job.tail = "downloading", ["ERROR: HTTP Error 429: Too Many Requests"]
+    check("429 is transient everywhere (other sites too)", avd.classify_failure(job, 1)[2] is True)
+    job.tail = ["ERROR: [vimeo] 1: Requested format is not available"]
+    job.attempt = 0
+    check("format error on a non-youtube link does not rotate clients",
+          avd.classify_failure(job, 1)[0].startswith("No downloadable format found"),
+          avd.classify_failure(job, 1)[0])
+
+
+def test_stagger():
+    print("starts are staggered")
+    work, out = tempfile.mkdtemp(), tempfile.mkdtemp()
+    eng = engine_with(out, fake_cmd(work, delay=30))
+    eng.parallel = 3
+    try:
+        eng.add([f"https://vimeo.com/{n}" for n in range(3)])
+        eng.tick()
+        started = sum(1 for j in eng.jobs if j.proc)
+        check("one start per tick at most", started == 1, started)
+        eng.tick()
+        check("a fast second tick starts nothing (stagger)", sum(1 for j in eng.jobs if j.proc) == 1,
+              sum(1 for j in eng.jobs if j.proc))
+        time.sleep(avd.START_STAGGER + 0.05)
+        eng.tick()
+        check("after the stagger another starts", sum(1 for j in eng.jobs if j.proc) == 2,
+              sum(1 for j in eng.jobs if j.proc))
+    finally:
+        eng.shutdown()
+
+
+def test_js_flags():
+    print("js + ejs flags")
+    settings = {}
+    real = avd.find_js_runtimes
+    try:
+        helper = [sys.executable, "-c", "print('--js-runtimes --remote-components')"]
+        avd.find_js_runtimes = lambda: ["node"]
+        flags = avd.js_flags(helper, settings)
+        check("node gets --js-runtimes node", "--js-runtimes" in flags and "node" in flags, flags)
+        check("and --remote-components ejs:github", "ejs:github" in flags, flags)
+        check("probe is cached in settings", isinstance(settings.get("js_probe"), dict)
+              and settings["js_probe"].get("flags", {}).get("--remote-components") is True, settings.get("js_probe"))
+        avd.find_js_runtimes = lambda: ["deno"]
+        flags = avd.js_flags(helper, settings)
+        check("deno needs no --js-runtimes (it is the default)", "--js-runtimes" not in flags, flags)
+        check("deno still gets remote components", "ejs:github" in flags, flags)
+        avd.find_js_runtimes = lambda: []
+        flags = avd.js_flags(helper, settings)
+        check("no runtime means no remote components either", flags == [], flags)
+        old = avd.run_quiet
+        try:
+            avd.run_quiet = lambda *a, **k: (True, "no flags here")
+            settings2 = {}
+            avd.find_js_runtimes = lambda: ["node"]
+            check("an old yt-dlp with no such flags gets none", avd.js_flags(helper, settings2) == [],
+                  avd.js_flags(helper, settings2))
+        finally:
+            avd.run_quiet = old
+    finally:
+        avd.find_js_runtimes = real
+    check("termux runtime hint", avd.js_runtime_hint(True, False) == "pkg install nodejs",
+          avd.js_runtime_hint(True, False))
+    check("windows runtime hint", "winget" in avd.js_runtime_hint(False, True), avd.js_runtime_hint(False, True))
+    check("linux/macos runtime hint", "apt" in avd.js_runtime_hint(False, False), avd.js_runtime_hint(False, False))
+
+
 def main():
     test_quality_and_sort()
     test_audio()
     test_playlist()
     test_playlist_json()
+    test_youtube_clients()
+    test_network_flags()
+    test_403_retry()
+    test_client_rotation_on_extraction_error()
+    test_rate_limit_backoff()
+    test_error_hints()
+    test_stagger()
+    test_js_flags()
     test_success()
     test_audio_download()
     test_failure_and_retry()
