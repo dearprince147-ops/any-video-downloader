@@ -52,9 +52,12 @@ one failed with a clear reason.*
 - **Audio-only** — a `Video / Audio` toggle when adding, with mp3, wav or "keep the
   original" (`m4a`, no re-encode) and an mp3 bitrate choice.
 - **Paste button** — one tap fills the field from the clipboard (`termux-api`,
-  Wayland, X11, PowerShell and macOS all supported).
-- **Tidy folders** — `Any Video Downloader/Video/`, `…/Audio/` (and a folder per
-  playlist from v1.2), created for you.
+  Wayland, X11, PowerShell and macOS all supported), and a big on-screen **Enter**
+  button submits the links alongside the keyboard Enter.
+- **Tidy folders** — downloads are written to a hidden `.avd-temp/` folder beside
+  `Any Video Downloader/` and only moved into `Video/`, `Audio/` or
+  `Playlists/<name>/` when they finish, so the download folder stays clean (no
+  `.part` files or leftovers). Paused files stay in temp and resume from there.
 - **Playlists** — a pure playlist or channel link opens a picker: one fast listing
   (no formats, no downloads), a filter box, All/None, and only what you tick gets
   queued. A `watch?v=…&list=…` link still downloads just the video unless you tap
@@ -138,6 +141,7 @@ That adds an `avd` command which runs exactly the same app (`avd`, `avd LINK`,
 |---|---|
 | Downloads | `~/storage/shared/download/Any Video Downloader/{Video,Audio}/` (Termux), `~/Downloads/Any Video Downloader/{Video,Audio}/` (Linux/macOS/Windows) |
 | Playlists | `…/Any Video Downloader/Playlists/<playlist title>/` |
+| Temp (in progress) | `.avd-temp/` beside `Any Video Downloader/` — finished files move out of it automatically |
 | Settings | `~/.config/anyvideodownloader/settings.json` (`%APPDATA%\anyvideodownloader\` on Windows) |
 | Queue | `~/.config/anyvideodownloader/queue.json` (same config folder) |
 | Log | `~/.config/anyvideodownloader/avd.log` |

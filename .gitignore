@@ -1,6 +1,7 @@
 # never publish: dev copy, legacy lineage, personal notes, backups, dev tooling
 app.dev.py
 old/
+docs/superpowers/
 upgrades.txt
 upgrades-plan.md
 tests/

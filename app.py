@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.7 - full-screen downloader for Termux, Linux, macOS and Windows.
+Any Video Downloader (AVD) v1.8 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -16,7 +16,7 @@ import argparse, collections, importlib, importlib.util, itertools, json, locale
 import shutil, signal, subprocess, sys, threading, time
 from urllib.parse import urlparse
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.7"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.8"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -695,6 +695,12 @@ class Engine:
         self._space_t = 0.0
         self.events = collections.deque(maxlen=20)
 
+    @property
+    def tmp_dir(self):
+        """Hidden working folder beside the download folder: partials live here until a job finishes."""
+        return os.environ.get("AVD_TMP_DIR") or os.path.join(
+            os.path.dirname(os.path.abspath(self.out_dir)), ".avd-temp")
+
     def event(self, text, kind="info"):
         self.events.append((text, kind))
 
@@ -886,7 +892,8 @@ class Engine:
             "--retries", "15", "--fragment-retries", "15", "--socket-timeout", "60",
             "--http-chunk-size", "10M", "--buffer-size", "64K",
             "-N", str(frags),
-            "-o", os.path.join(self.job_dir(j), f"%(title).150B [%(id)s]{suffix}.%(ext)s"),
+            "-P", f"temp:{self.tmp_dir}", "-P", f"home:{self.job_dir(j)}",
+            "-o", f"%(title).150B [%(id)s]{suffix}.%(ext)s",
             "--progress-template", tmpl,
             "--progress-template", "postprocess:AVD|PP|%(progress.status)s|%(progress.postprocessor)s",
         ] + extras + self.extra_flags + ["--", j.url])
@@ -899,6 +906,7 @@ class Engine:
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         try:
             os.makedirs(self.job_dir(j), exist_ok=True)
+            os.makedirs(self.tmp_dir, exist_ok=True)
             proc = subprocess.Popen(self.build_cmd(j), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
                                     bufsize=1, start_new_session=True, env=env)
@@ -1050,6 +1058,7 @@ class Engine:
             j.samples.clear()
             if rc == 0:
                 j.error = None
+                self._settle_output(j)
                 if (self.compat and not j.audio and j.final_path and j.final_path.lower().endswith(".mp4")
                         and os.path.isfile(j.final_path)):
                     j.state, j.phase = "processing", "Checking compatibility"
@@ -1088,13 +1097,38 @@ class Engine:
         j.state, j.retry_at, j.error = "retrying", time.time() + wait, why
         log(f"#{j.id} retry {j.attempt}/{AUTO_RETRIES} in {wait}s ({why})")
 
+    def _settle_output(self, j):
+        """Make j.final_path point at the finished file inside the job's own folder.
+
+        yt-dlp downloads into the temp folder and moves the result to the home path itself;
+        if that move did not happen the temp file is moved here instead.
+        """
+        if not j.final_path:
+            return
+        dest_dir = self.job_dir(j)
+        dest = os.path.join(dest_dir, os.path.basename(j.final_path))
+        if os.path.abspath(j.final_path) == os.path.abspath(dest):
+            return
+        if os.path.isfile(dest):
+            j.final_path = dest
+        elif os.path.isfile(j.final_path):
+            try:
+                os.makedirs(dest_dir, exist_ok=True)
+                shutil.move(j.final_path, dest)
+                j.final_path = dest
+                log(f"#{j.id} moved out of temp: {dest}")
+            except OSError as e:
+                log(f"#{j.id} move from temp failed, keeping temp file: {e}")
+        else:
+            j.final_path = dest
+
     def _mark_done(self, j):
-        j.state = "done"
         if j.final_path and os.path.isfile(j.final_path):
             j.final_size = os.path.getsize(j.final_path)
             j.title = j.title or os.path.basename(j.final_path)
         log(f"#{j.id} done: {j.final_path}")
         self.event(f"Saved {(j.title or 'video')[:40]}", "good")
+        j.state = "done"            # last: anyone who sees 'done' also sees the event
 
     def _compat_then_done(self, j):
         try:
@@ -1505,6 +1539,7 @@ class AddScreen(ModalScreen):
                 yield Segmented([(False, "Video"), (True, "Audio")], False, self._pick)
                 yield Button("Paste", id="paste")
                 yield Button("Playlist", id="playlist")
+            yield Button("Enter", id="enter")
             yield Static(f"{res_label(self.app.engine.res)}. Enter adds, Esc closes", classes="muted")
 
     def _pick(self, value):
@@ -1525,6 +1560,8 @@ class AddScreen(ModalScreen):
                 self.notify("Paste a playlist link first", severity="warning", timeout=4)
                 return
             self.dismiss(("playlist", text, self.audio))
+        elif event.button.id == "enter":
+            self.dismiss(("links", self.query_one(LinkInput).value, self.audio))
 
     def on_input_submitted(self, event):
         self.dismiss(("links", event.value, self.audio))
@@ -2029,6 +2066,9 @@ Segmented { width: auto; height: 1; }
 .opts { height: auto; }
 .opts Segmented { width: auto; }
 .opts Button { margin: 0 0 0 1; min-width: 8; }
+#enter { width: 100%; height: 3; margin-top: 1; text-style: bold;
+         background: $primary; color: $background; }
+#enter:hover, #enter:focus { background: $accent; color: $background; }
 #quality { width: 100%; }
 .panel.wide { width: 76; height: 80%; }
 #plfilter { margin-top: 1; }
