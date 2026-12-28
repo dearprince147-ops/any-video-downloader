@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Any Video Downloader (AVD) v1.8 - full-screen downloader for Termux, Linux, macOS and Windows.
+Any Video Downloader (AVD) v1.9 - full-screen downloader for Termux, Linux, macOS and Windows.
 
   python app.py [LINK ...]     open the dashboard (optionally with links queued)
   python app.py -q 480 -n 3    quality / downloads at once, for this run
@@ -14,9 +14,9 @@ In the app: paste a link anywhere or press a, s for settings, ? for all keys.
 
 import argparse, collections, importlib, importlib.util, itertools, json, locale, os, re
 import shutil, signal, subprocess, sys, threading, time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
-APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.8"
+APP_NAME, SHORT_NAME, VERSION = "Any Video Downloader", "AVD", "1.9"
 TEXTUAL_SPEC = "textual>=8.2,<9"
 
 IS_WINDOWS = sys.platform.startswith("win")
@@ -195,12 +195,14 @@ def parse_links(text):
     text = re.sub(r"\x1b\[20[01]~", "", text or "")
     good, bad = [], []
     for tok in text.split():
-        tok = tok.strip("<>\"'()[]{}")
+        tok = tok.strip("<>\"'()[]{}").rstrip(",;.")
         if not tok:
             continue
         if re.match(r"^https?://[^\s/]+", tok, re.I):
             good.append(tok)
         elif tok.lower().startswith("www."):
+            good.append("https://" + tok)
+        elif re.match(r"^([\w-]+\.)+[a-z]{2,}/\S+$", tok, re.I):
             good.append("https://" + tok)
         else:
             bad.append(tok)
@@ -469,15 +471,14 @@ def youtube_client_arg(url, attempt):
 
 
 def is_pure_playlist(url):
-    """A link that is *only* a list of videos - safe to open the picker for without asking."""
-    u = url.lower()
-    if any(h in u for h in PLAYLIST_PATHS):
+    """A link that is *only* a list of videos - safe to open the picker without asking."""
+    p = urlparse(url.lower())
+    path, query = p.path, parse_qs(p.query)
+    if re.search(r"/(video|photo|shorts|reel)/[\w-]+", path):   # tiktok.com/@name/video/123
+        return False
+    if any(h in path for h in PLAYLIST_PATHS):
         return True
-    return "list=" in u and "v=" not in u            # watch?v=X&list=Y is a video with a list attached
-
-
-def looks_like_playlist(url):
-    return any(h in url.lower() for h in (*PLAYLIST_PATHS, "list="))
+    return "list" in query and "v" not in query and p.hostname != "youtu.be"
 
 
 def safe_name(title):
@@ -511,6 +512,32 @@ def parse_playlist_json(data, url):
             entries.append({"url": link, "title": e.get("title") or link, "id": e.get("id") or "",
                             "duration": e.get("duration")})
     return "playlist", data.get("title") or data.get("playlist_title") or "", entries
+
+
+def format_args(res, audio):
+    if audio:       # best audio stream, m4a preferred so "keep" gives a file every player opens
+        return ["-f", "ba[ext=m4a]/ba/b"]
+    # highest resolution up to the chosen one, then higher fps, h264 + aac up to 1080p where they exist
+    sort = ["res" if res == BEST else f"res:{res}", "fps",
+            *([] if res == BEST or res > 1080 else ["vcodec:h264"]), "acodec:aac"]
+    return ["-f", FORMAT, "-S", ",".join(sort)]
+
+
+def probe_video(url, res, audio, extra=()):
+    """(title, seconds, bytes) of what would be downloaded, or None."""
+    cmd = ytdlp_cmd()
+    if not cmd:
+        return None
+    ok, out = run_quiet(list(cmd) + format_args(res, audio) + youtube_client_arg(url, 0) + list(extra) + [
+        "-J", "--flat-playlist", "--no-playlist", "--no-warnings", "--socket-timeout", "15", "--", url], timeout=45)
+    try:
+        d = json.JSONDecoder().raw_decode(out[max(0, out.find("{")):])[0]
+        if not ok or d.get("_type") == "playlist":
+            return None
+        sizes = [f.get("filesize") or f.get("filesize_approx") for f in d.get("requested_formats") or [d]]
+        return d.get("title") or url, d.get("duration"), sum(sizes) if all(sizes) else None
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 def probe_playlist(url):
@@ -708,16 +735,16 @@ class Engine:
     def add(self, urls, res=None, audio=False, fmt=None, playlist=None):
         added, dups = [], 0
         with self.lock:
-            live = {j.url for j in self.jobs if j.state in UNFINISHED_STATES}
+            live = {(j.url, j.audio) for j in self.jobs if j.state in UNFINISHED_STATES}
             for u in urls:
-                if u in live:
+                if (u, audio) in live:
                     dups += 1
                     continue
                 j = Job(u, res=res or self.res, audio=audio,
                         fmt=(fmt or self.audio_format) if audio else None, playlist=playlist)
                 self.jobs.append(j)
                 added.append(j)
-                live.add(u)
+                live.add((u, audio))
             if playlist:
                 for n, j in enumerate(added, 1):
                     j.pl_index, j.pl_total = n, len(added)
@@ -779,6 +806,8 @@ class Engine:
 
     def cancel(self, j):
         with self.lock:
+            if j.state == "processing" and not j.proc:
+                return "Converting the finished file, it can't be cancelled now"
             if j.state in ("starting", "downloading", "processing"):
                 j.intent, j.state = "cancel", "stopping"
                 self._kill(j)
@@ -868,18 +897,13 @@ class Engine:
                 "|%(info.width)s|%(info.height)s|%(info.fps)s|%(info.duration)s|%(info.title)s")
         cmd = list(self.ytcmd)
         if j.audio:
-            # best audio stream, m4a preferred so "keep" gives a file every player opens
-            cmd += ["-f", "ba[ext=m4a]/ba/b"]
+            cmd += format_args(j.res, True)
             if fmt != "keep":
                 cmd += ["-x", "--audio-format", fmt]
                 if fmt == "mp3":
                     cmd += ["--audio-quality", f"{self.audio_bitrate}K"]
         else:
-            # highest resolution up to the chosen one (uncapped for Best), then higher fps always,
-            # then h264 + aac for compatibility - but only up to 1080p, where those actually exist
-            sort = ["res" if j.res == BEST else f"res:{j.res}", "fps",
-                    *([] if j.res == BEST or j.res > 1080 else ["vcodec:h264"]), "acodec:aac"]
-            cmd += ["-f", FORMAT, "-S", ",".join(sort)]
+            cmd += format_args(j.res, False)
         frags = max(2, min(4, 16 // max(1, self.parallel)))
         extras = []
         if self.embed_meta:
@@ -953,14 +977,14 @@ class Engine:
         threading.Thread(target=run, daemon=True).start()
 
     def _reader(self, j, proc):
-        try:
-            for raw in proc.stdout:
-                line = raw.rstrip("\r\n")
-                if line:
-                    j.last_activity = time.time()
+        for raw in proc.stdout:
+            line = raw.rstrip("\r\n")
+            if line:
+                j.last_activity = time.time()
+                try:
                     self._parse(j, line)
-        except Exception as e:  # never let a reader thread die silently
-            log(f"#{j.id} reader error: {e!r}")
+                except Exception as e:  # keep draining, or the pipe fills and yt-dlp hangs
+                    log(f"#{j.id} reader error: {e!r}")
         rc = proc.wait()
         self._finish(j, rc)
 
@@ -968,7 +992,7 @@ class Engine:
         if line.startswith("AVD|"):
             p = line.split("|", 15)
             if p[1] == "PP":
-                if len(p) > 3 and p[2] == "started":
+                if len(p) > 3 and p[2] == "started" and j.downloaded:
                     j.state = "processing"
                     name = p[3]
                     j.phase = ("Merging video + audio" if name == "Merger" else
@@ -1417,7 +1441,8 @@ def card_text(j, e, width, now):
         mid = progress(BLUE) if frac is not None else sweep(width, now)
         idle = now - j.last_activity
         if s == "starting" and not j.downloaded:
-            low = Text(f"Finding the best {j.res}p stream…", style=MUTED)
+            what = "audio" if j.audio else "stream" if j.res == BEST else f"{j.res}p stream"
+            low = Text(f"Finding the best {what}…", style=MUTED)
         elif idle > 10:
             low = Text(f"No data for {int(idle)}s, restarts at {STALL_TIMEOUT}s", style=AMBER)
         elif j.note and now - j.note_t < 8:
@@ -1457,10 +1482,10 @@ def card_text(j, e, width, now):
         low = Text.assemble(("✓ ", GREEN), f"{'Already saved' if j.already else 'Saved'}  {size}")
     elif s == "failed":
         mid = Text(f"✕ {j.error or 'Failed'}", style=RED)
-        low = Text(clean(j.error_raw or short_url(j.url)), style=MUTED)
+        low = Text("Enter shows details, t tries again", style=MUTED)
     else:
         mid = Text("─" * width, style=TRACK)
-        low = Text("Cancelled. Press t to download it again", style=MUTED)
+        low = Text("Cancelled. t downloads it again", style=MUTED)
     mid.truncate(width, overflow="ellipsis")
     low.truncate(width, overflow="ellipsis")
     return Text("\n").join([top, mid, low])
@@ -1482,7 +1507,10 @@ class JobCard(Static):
         self.set_class(selected, "-selected")
 
     def on_click(self):
-        self.screen.select(self.job)
+        if self.screen.selected is self.job:
+            self.screen.action_open()
+        else:
+            self.screen.select(self.job)
 
 
 class Hint(Static):
@@ -1512,62 +1540,165 @@ class Restore(Static):
         self.screen.action_restore()
 
 
+def background(app, work, done):
+    """Run slow work on a daemon thread, so quitting never waits for it."""
+    def run():
+        result = work()
+        try:
+            if app.is_running:
+                app.call_from_thread(done, result)
+        except Exception:        # the app closed meanwhile
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
 class LinkInput(Input):
     def _on_paste(self, event):
         """Keep every line of a multi-line paste (Input keeps only the first)."""
         text = " ".join((event.text or "").split())
         if text:
-            if self.value and not self.value.endswith(" "):
+            start, end = sorted(self.selection)
+            if start == end and self.value[:start].strip() and not self.value[:start].endswith(" "):
                 text = " " + text
-            self.insert_text_at_cursor(text + " ")
+            self.replace(text + " ", start, end)
         event.prevent_default()
         event.stop()
 
 
-class AddScreen(ModalScreen):
+class Modal(ModalScreen):
+    def on_click(self, event):
+        if event.widget is self:          # tap outside the panel
+            self.dismiss(None)
+
+
+class AddScreen(Modal):
     BINDINGS = [("escape", "dismiss")]
 
     def __init__(self):
         super().__init__()
         self.audio = False
+        self.res, self._timer, self._want, self._cache = None, None, (), {}
 
     def compose(self):
-        with Vertical(classes="panel"):
-            yield Static("Add links", classes="title")
-            yield LinkInput(placeholder="Paste one or more links")
-            with Horizontal(classes="opts"):
-                yield Segmented([(False, "Video"), (True, "Audio")], False, self._pick)
+        self.res = self.app.engine.res
+        with VerticalScroll(classes="panel", can_focus=False):
+            yield Static("New download", classes="title")
+            with Horizontal(id="linkrow"):
+                yield LinkInput(placeholder="Video or playlist link")
                 yield Button("Paste", id="paste")
-                yield Button("Playlist", id="playlist")
-            yield Button("Enter", id="enter")
-            yield Static(f"{res_label(self.app.engine.res)}. Enter adds, Esc closes", classes="muted")
+            yield Segmented([(False, "  Video  "), (True, "  Audio  ")], False, self._pick)
+            yield Select([(f"{q}p", q) for q in QUALITIES] + [("Best available", BEST)],
+                         value=self.res, allow_blank=False, id="pickres")
+            yield Static("", id="preview")
+            yield Static("", id="detected", classes="muted")
+            yield Button("Download", id="enter", disabled=True)
+            yield Button("", id="playlist")
+
+    def on_mount(self):
+        self._refresh()
+        self._paste(auto=True)
+
+    def _paste(self, auto=False):
+        background(self.app, read_clipboard, lambda text: self._pasted(text, auto))
+
+    def _pasted(self, text, auto):
+        if not self.is_mounted:
+            return
+        field = self.query_one(LinkInput)
+        links = parse_links(text)[0]
+        if auto and (field.value or not links):
+            return
+        if not links:
+            self.notify("No link in the clipboard" if text else "Clipboard is empty or can't be read",
+                        severity="warning")
+            return
+        have = field.value.split()
+        field.value = " ".join(have + [u for u in links if u not in have])
+        field.focus()
+        if auto:
+            field.action_select_all()     # typing or pasting replaces the guess
+
+    def on_paste(self, event):            # paste while a button has focus
+        self.query_one(LinkInput)._on_paste(event)
 
     def _pick(self, value):
         self.audio = value
+        self._refresh()
+
+    def on_select_changed(self, event):
+        self.res = event.value
+        self._refresh()
+
+    def _preview(self, key):
+        """Look a single video up once typing has settled."""
+        if key == self._want:
+            return
+        self._want = key
+        if self._timer:
+            self._timer.stop()
+        box = self.query_one("#preview", Static)
+        box.display = key is not None
+        if key is None:
+            return
+        if key in self._cache:
+            return self._show(key, self._cache[key])
+        box.update(Text("Looking up the video…", style=MUTED))
+        extra = list(self.app.engine.extra_flags)
+        self._timer = self.set_timer(0.8, lambda: background(
+            self.app, lambda: probe_video(*key, extra), lambda info: self._show(key, info)))
+
+    def _show(self, key, info):
+        if info:
+            self._cache[key] = info
+        if not self.is_mounted or key != self._want:     # the link or choice changed meanwhile
+            return
+        box = self.query_one("#preview", Static)
+        if not info:
+            box.update(Text("No preview. You can still download it", style=MUTED))
+            return
+        title, secs, size = info
+        if key[2] and self.app.engine.audio_format != "keep":    # converted: size differs from the source
+            mp3 = self.app.engine.audio_format == "mp3"
+            size = secs * self.app.engine.audio_bitrate * 125 if mp3 and secs else None
+        facts = ([fmt_eta(secs)] if secs else []) + ([f"about {fmt_bytes(size)}"] if size else [])
+        box.update(Text.assemble((clean(title)[:80], f"bold {TEXT}"), ("\n" if facts else "") + "  ".join(facts), style=MUTED))
+
+    def _refresh(self):
+        value = self.query_one(LinkInput).value
+        links, bad = parse_links(value)
+        e = self.app.engine
+        main, extra = self.query_one("#enter", Button), self.query_one("#playlist", Button)
+        main.disabled = not links
+        extra.display = len(links) == 1 and not is_pure_playlist(links[0])
+        extra.label = "Choose from its playlist" if links and "list" in parse_qs(urlparse(links[0]).query) else "Open as a list"
+        quality = f"audio, {e.audio_format}" if self.audio else res_label(self.res)
+        if any(is_pure_playlist(u) for u in links):
+            main.label, note = "Choose videos", "Playlist found"
+        else:
+            main.label = f"Download {len(links)}" if len(links) > 1 else "Download"
+            note = (f"{len(links)} link{'s' * (len(links) > 1)}, {quality}" if links
+                    else "That doesn't look like a link" if value.strip() else f"Saves as {quality}")
+        self.query_one("#detected", Static).update(note)
+        self.query_one("#pickres").display = not self.audio
+        single = len(links) == 1 and not is_pure_playlist(links[0])
+        self._preview((links[0], self.res, self.audio) if single else None)
+
+    def on_input_changed(self, event):
+        self._refresh()
 
     def on_button_pressed(self, event):
         if event.button.id == "paste":
-            text = read_clipboard()
-            if not text:
-                self.notify("No clipboard here. On Termux: pkg install termux-api", severity="warning", timeout=5)
-                return
-            field = self.query_one(LinkInput)
-            field.value = " ".join([field.value.strip(), " ".join(text.split())]).strip()
-            field.focus()
-        elif event.button.id == "playlist":
-            text = self.query_one(LinkInput).value.strip()
-            if not text:
-                self.notify("Paste a playlist link first", severity="warning", timeout=4)
-                return
-            self.dismiss(("playlist", text, self.audio))
-        elif event.button.id == "enter":
-            self.dismiss(("links", self.query_one(LinkInput).value, self.audio))
+            self._paste()
+        else:
+            mode = "playlist" if event.button.id == "playlist" else "links"
+            self.dismiss((mode, self.query_one(LinkInput).value, self.audio, self.res))
 
     def on_input_submitted(self, event):
-        self.dismiss(("links", event.value, self.audio))
+        if parse_links(event.value)[0]:
+            self.dismiss(("links", event.value, self.audio, self.res))
 
 
-class PlaylistScreen(ModalScreen):
+class PlaylistScreen(Modal):
     """Pick what to download out of a playlist. One --flat-playlist call fills the list."""
     BINDINGS = [("escape", "dismiss"), Binding("a", "all"), Binding("n", "none")]
 
@@ -1588,16 +1719,16 @@ class PlaylistScreen(ModalScreen):
                 yield Button("None", id="none")
                 yield Button("Download", id="go", disabled=True)
 
+    def on_click(self, event):
+        if self.checked:
+            event.prevent_default()       # a stray tap must not throw away the ticks
+
     def on_mount(self):
         self.query_one("#plfilter").display = False
         self.query_one("#pllist").display = False
-        self.run_worker(self._probe, thread=True, exclusive=True)
+        background(self.app, lambda: probe_playlist(self.url), lambda r: self._loaded(*r))
 
     # ---- loading -----------------------------------------------------------
-    def _probe(self):
-        data, error = probe_playlist(self.url)
-        self.app.call_from_thread(self._loaded, data, error)
-
     def _loaded(self, data, error):
         if not self.is_mounted:                      # dismissed while we were fetching
             return
@@ -1649,7 +1780,7 @@ class PlaylistScreen(ModalScreen):
                 continue
             mark = "✓ " if e["id"] in self.have else ""
             dur = f"  {fmt_eta(e['duration'])}" if e.get("duration") else ""
-            rows.append((f"{mark}{i + 1}. {clean(e['title'])[:60]}{dur}", i, i in self.checked))
+            rows.append((Text(f"{mark}{i + 1}. {clean(e['title'])[:60]}{dur}"), i, i in self.checked))
         self.shown = [i for i in range(len(self.entries))
                         if not query or query in self.entries[i]["title"].lower()]
         lst = self.query_one("#pllist", SelectionList)
@@ -1692,7 +1823,7 @@ class PlaylistScreen(ModalScreen):
             self.dismiss((self.kind, self.pl_title, picked, self.audio))
 
 
-class ConfirmScreen(ModalScreen):
+class ConfirmScreen(Modal):
     BINDINGS = [Binding("y", "answer(True)"), Binding("n,escape", "answer(False)"),
                 Binding("left,right", "app.focus_next")]
 
@@ -1721,7 +1852,7 @@ class ConfirmScreen(ModalScreen):
 class HelpScreen(ModalScreen):
     BINDINGS = [("escape,question_mark,q,enter", "dismiss")]
     KEYS = (("a", "add links, or just paste"), ("↑ ↓", "select"), ("← →", "pause / resume"),
-            ("space", "toggle pause"), ("enter", "open a finished video"), ("x", "cancel or remove"),
+            ("space", "toggle pause"), ("enter", "open, or see why it failed"), ("x", "cancel or remove"),
             ("t", "retry"), ("c", "clear finished"), ("p r", "pause all / resume all"),
             ("u", "restore last session"), ("+ -", "downloads at once"), ("s", "settings"), ("q", "quit"))
 
@@ -1778,7 +1909,7 @@ class Segmented(Static, can_focus=True):
                 break
 
 
-class SettingsScreen(ModalScreen):
+class SettingsScreen(Modal):
     BINDINGS = [Binding("escape,s,q", "dismiss"), Binding("up,k", "app.focus_previous", priority=True),
                 Binding("down,j", "app.focus_next", priority=True)]
 
@@ -1812,10 +1943,12 @@ class SettingsScreen(ModalScreen):
             self.app.set_quality(event.value)
 
     def on_mount(self):
+        self.bitrate = self.query(Segmented)[2]
         self.refresh_update()
         self.set_interval(0.3, self.refresh_update)
 
     def refresh_update(self):
+        self.bitrate.display = self.app.engine.audio_format == "mp3"
         u = self.app.updater
         text, color, button = {
             "idle": ("", MUTED, "Check for updates"),
@@ -1837,6 +1970,26 @@ class SettingsScreen(ModalScreen):
     def on_button_pressed(self):
         u = self.app.updater
         u.install() if u.state == "available" else u.check()
+
+
+class DetailScreen(Modal):
+    BINDINGS = [("escape,q", "dismiss")]
+
+    def __init__(self, job):
+        super().__init__()
+        self.job = job
+
+    def compose(self):
+        j = self.job
+        with VerticalScroll(classes="panel wide"):
+            yield Static(Text(j.error or "Download failed", style=f"bold {RED}"))
+            yield Static(Text(clean(j.title or "")), classes="muted")
+            yield Static(Text(j.url), classes="muted")
+            yield Static(Text("\n".join(clean(x) for x in j.tail) or j.error_raw or "No output"), classes="muted")
+            yield Button("Try again", id="again")
+
+    def on_button_pressed(self):
+        self.dismiss(True)
 
 
 class Dashboard(Screen):
@@ -1933,7 +2086,7 @@ class Dashboard(Screen):
             act = {"downloading": ("do('pause')", "←", "pause"), "starting": ("do('pause')", "←", "pause"),
                    "queued": ("do('pause')", "←", "pause"), "retrying": ("do('pause')", "←", "pause"),
                    "paused": ("do('resume')", "→", "resume"), "done": ("open", "enter", "open"),
-                   "failed": ("do('retry')", "t", "retry"), "cancelled": ("do('retry')", "t", "retry")}.get(j.state)
+                   "failed": ("open", "enter", "details"), "cancelled": ("do('retry')", "t", "retry")}.get(j.state)
         if act and self._seen.get("act") != act:
             self._seen["act"] = act
             hints[0].show_key(*act)
@@ -1958,15 +2111,15 @@ class Dashboard(Screen):
         def added(picked):
             if not picked or not picked[1]:
                 return
-            mode, text, audio = picked
+            mode, text, audio, res = picked
             if mode == "playlist":
                 links = parse_links(text)[0]
                 if links:
-                    self.app.open_playlist(links[0], audio)
+                    self.app.open_playlist(links[0], audio, res)
                 else:
                     self.notify("That isn't a link", severity="warning", timeout=3)
             else:
-                self.app.add_links(text, audio)
+                self.app.add_links(text, audio, res)
         self.app.push_screen(AddScreen(), added)
 
     def action_settings(self):
@@ -1998,7 +2151,9 @@ class Dashboard(Screen):
 
         def answer(yes):
             if yes and j in e.jobs:
-                e.cancel(j)
+                message = e.cancel(j)
+                if message:
+                    self.notify(message, timeout=3)
                 self.sync()
         question = "Remove this failed download?" if j.state == "failed" else "Cancel this download?"
         detail = f"{(j.title or short_url(j.url))[:60]}\nFiles on disk are not deleted."
@@ -2025,7 +2180,16 @@ class Dashboard(Screen):
 
     def action_open(self):
         j = self.selected
-        if not (j and j.state == "done" and j.final_path and os.path.isfile(j.final_path)):
+        if j and j.state == "failed":
+            def again(yes):
+                if yes:
+                    self.app.engine.retry(j)
+                    self.sync()
+            return self.app.push_screen(DetailScreen(j), again)
+        if not (j and j.state == "done"):
+            return
+        if not (j.final_path and os.path.isfile(j.final_path)):
+            self.notify("That file was moved or deleted", severity="warning")
             return
         try:
             if not open_path(j.final_path):
@@ -2063,12 +2227,17 @@ Input { border: tall #3b3f4a; background: $panel; }
 .buttons { height: auto; align-horizontal: right; }
 .buttons Button { margin-left: 2; }
 Segmented { width: auto; height: 1; }
-.opts { height: auto; }
-.opts Segmented { width: auto; }
-.opts Button { margin: 0 0 0 1; min-width: 8; }
-#enter { width: 100%; height: 3; margin-top: 1; text-style: bold;
-         background: $primary; color: $background; }
-#enter:hover, #enter:focus { background: $accent; color: $background; }
+#linkrow { height: 3; margin-bottom: 1; }
+#linkrow Input { width: 1fr; }
+#linkrow Button { height: 3; min-width: 9; margin: 0 0 0 1; }
+#detected { margin: 1 0 0 0; }
+#enter { width: 100%; height: 3; text-style: bold; background: $primary; color: $background; }
+#enter:focus { text-style: bold reverse; }
+#enter:disabled { background: $panel; color: #8a8d98; }
+#playlist { width: 100%; background: transparent; color: $primary; }
+#playlist:focus { background: $panel; }
+#pickres { width: 100%; margin-top: 1; }
+#preview { margin-top: 1; }
 #quality { width: 100%; }
 .panel.wide { width: 76; height: 80%; }
 #plfilter { margin-top: 1; }
@@ -2144,25 +2313,27 @@ class AVD(App):
             self.locked = want
             threading.Thread(target=wake_lock, args=(want,), daemon=True).start()
 
-    def add_links(self, text, audio=False):
+    def add_links(self, text, audio=False, res=None):
         good, bad = parse_links(text)
         lists = [u for u in good if is_pure_playlist(u)]
-        added, dups = self.engine.add([u for u in good if u not in lists], audio=audio)
+        added, dups = self.engine.add([u for u in good if u not in lists], res=res, audio=audio)
         if added:
-            what = f"as {self.engine.audio_format}" if audio else f"at {res_label(self.engine.res)}"
+            what = f"as {self.engine.audio_format}" if audio else f"at {res_label(res or self.engine.res)}"
             self.notify(f"Added {len(added)} {what}", timeout=3)
             self.dash.sync()
             self.dash.select(added[0])
         if dups:
             self.notify("Already in the list", severity="warning", timeout=3)
+        if bad and (added or lists):
+            self.notify(f"Skipped {len(bad)} that weren't links", severity="warning", timeout=3)
         if lists:
             if len(lists) > 1:
                 self.notify("One playlist at a time - opening the first", severity="warning", timeout=4)
-            self.open_playlist(lists[0], audio)
+            self.open_playlist(lists[0], audio, res)
         elif bad and not added:
             self.notify(f"That isn't a link: {bad[0][:30]}", severity="warning", markup=False)
 
-    def open_playlist(self, url, audio=False):
+    def open_playlist(self, url, audio=False, res=None):
         """Read a playlist in the background, then ask what to take from it."""
         def picked(result):
             if not result:
@@ -2170,13 +2341,13 @@ class AVD(App):
             kind, title, items, want_audio = result
             urls = [u for u, _ in items]
             if kind == "video":
-                jobs, _ = self.engine.add(urls, audio=want_audio)
+                jobs, _ = self.engine.add(urls, res=res, audio=want_audio)
                 if jobs:
                     self.notify("That link is one video, not a playlist", timeout=4)
             else:
-                jobs, _ = self.engine.add(urls, audio=want_audio, playlist=title)
+                jobs, _ = self.engine.add(urls, res=res, audio=want_audio, playlist=title)
                 if jobs:
-                    self.notify(f"Added {len(jobs)} from {title}", timeout=4)
+                    self.notify(f"Added {len(jobs)} from {title}", timeout=4, markup=False)
             if jobs:
                 self.dash.sync()
                 self.dash.select(jobs[0])
@@ -2240,7 +2411,7 @@ def main(args):
     if res not in QUALITIES and res != BEST:
         res = DEFAULT_QUALITY
     parallel = args.parallel or settings.get("parallel") or DEFAULT_PARALLEL
-    engine = Engine(out_dir, max(1, min(MAX_PARALLEL, int(parallel))), res)
+    engine = Engine(out_dir, max(1, min(MAX_PARALLEL, int(num(parallel) or DEFAULT_PARALLEL))), res)
     if settings.get("audio_format") in AUDIO_FORMATS:
         engine.audio_format = settings["audio_format"]
     if settings.get("audio_bitrate") in AUDIO_BITRATES:

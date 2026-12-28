@@ -51,9 +51,13 @@ one failed with a clear reason.*
   wins; H.264 + AAC are preferred where they exist (up to 1080p) for compatibility.
 - **Audio-only** — a `Video / Audio` toggle when adding, with mp3, wav or "keep the
   original" (`m4a`, no re-encode) and an mp3 bitrate choice.
-- **Paste button** — one tap fills the field from the clipboard (`termux-api`,
-  Wayland, X11, PowerShell and macOS all supported), and a big on-screen **Enter**
-  button submits the links alongside the keyboard Enter.
+- **One-button Add screen** — a copied link fills in by itself (where the clipboard
+  can be read: `termux-api`, Wayland, X11, PowerShell, macOS), with **Paste** beside
+  the field. One main button adapts: *Download*, *Download 3* or *Choose videos*.
+- **Preview and per-download quality** — a single link shows its title, plus length
+  and estimated size when the site provides them. Pick a quality just for that download.
+- **Failure details** — press Enter on a failed download (or tap it when selected)
+  to see the log and try again.
 - **Tidy folders** — downloads are written to a hidden `.avd-temp/` folder beside
   `Any Video Downloader/` and only moved into `Video/`, `Audio/` or
   `Playlists/<name>/` when they finish, so the download folder stays clean (no
@@ -61,7 +65,7 @@ one failed with a clear reason.*
 - **Playlists** — a pure playlist or channel link opens a picker: one fast listing
   (no formats, no downloads), a filter box, All/None, and only what you tick gets
   queued. A `watch?v=…&list=…` link still downloads just the video unless you tap
-  `Playlist`. Videos already in that playlist's folder are marked and left unticked,
+  *Choose from its playlist*. Videos already in that playlist's folder are marked and left unticked,
   and private/deleted entries are skipped and counted. Links passed on the command
   line go through the same picker.
 - **Keyboard *and* touch** — every row and button is tappable, so it works with a
